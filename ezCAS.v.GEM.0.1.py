@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
+# ruff:  noqa: F401
 import argparse
 import base64
 import datetime
-from datetime import date
+import errno
 import hashlib
 import json
 import os
-import errno
 import shlex
 import shutil
 import stat
@@ -15,10 +15,11 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as XmlTree
+from datetime import date
 from pathlib import Path
-from tzlocal import get_localzone
 
 from icecream import ic
+from tzlocal import get_localzone
 
 CONFIG_FILE = ".CAS_datastore.config"
 
@@ -194,8 +195,77 @@ def get_file_timestamps(filepath, st=None):
         "earliest_time": earliest_time,
     }
 
+    # def extract_xattrs_elements(filepath, encoding="text", method="local_bin"):
+    #     """
+    #     Extracts and returns all extended attributes of a file using either the
+    #     system binary utility 'getfattr' (default) or Python's os xattr functions.
 
-def extract_xattrs(filepath, encoding="text", method="local_bin"):
+    #     Calls getfattr with the -d (dump all extended attributes) and -e
+    #     (encoding: 'text', 'hex', or 'base64') flags, capturing all attributes
+    #     and storing the encoded values as returned for sidecar inclusion.
+    #     When method is 'python', encodes attribute values into the corresponding
+    #     text, hex, or base64 representation.
+
+    #     Args:
+    #         filepath (str or Path): The path to the file.
+    #         encoding (str): The encoding format for attribute values ('text', 'hex', or 'base64').
+    #                         Default is 'text'.
+    #         method (str): Extraction method: 'local_bin' (default, uses system getfattr utility)
+    #                     or 'python' (uses os.listxattr / os.getxattr).
+
+    #     Returns:
+    #         dict: A dictionary mapping extended attribute names to their encoded values.
+    #     """
+    #     xattrs = {}
+
+    #     if method == "local_bin":
+    #         try:
+    #             attrs_raw_output = subprocess.run(
+    #                 # ["getfattr", "-d", "-m", "-", "-e", encoding, str(filepath)],
+    #                 ["getfattr", "-d", "-e", encoding, str(filepath)],
+    #                 capture_output=True,
+    #                 text=True,
+    #                 check=False,
+    #             )
+    #             if attrs_raw_output.returncode == 0:
+    #                 for line in attrs_raw_output.stdout.splitlines():
+    #                     line = line.strip()
+    #                     if not line or line.startswith("#"):
+    #                         continue
+    #                     if "=" in line:
+    #                         attr_name, val = line.split("=", 1)
+    #                         xattrs[attr_name.strip()] = val.strip()
+    #                 return xattrs, attrs_raw_output
+    #         except (OSError, subprocess.SubprocessError):
+    #             pass
+
+    #     if method == "python" or not xattrs:
+    #         xattrs = {}
+    #         if not hasattr(os, "listxattr"):
+    #             return xattrs
+    #         try:
+    #             attrs_raw_output = os.listxattr(filepath)
+    #             for attr in attrs_raw_output:
+    #                 try:
+    #                     value = os.getxattr(filepath, attr)
+    #                     if encoding == "base64":
+    #                         xattrs[attr] = base64.b64encode(value).decode("ascii")
+    #                     elif encoding == "hex":
+    #                         xattrs[attr] = "0x" + value.hex()
+    #                     elif encoding == "text":
+    #                         xattrs[attr] = value.decode("utf-8", errors="replace")
+    #                     else:
+    #                         xattrs[attr] = str(value)
+    #                 except OSError:
+    #                     continue
+    #         except OSError:
+    #             pass
+    #         return (xattrs, attrs_raw_output)
+
+    #     return (xattrs, attrs_raw_output)
+
+
+def metadata_extract_xattrs(filepath, encoding="text", method="local_bin"):
     """
     Extracts and returns all extended attributes of a file using either the
     system binary utility 'getfattr' (default) or Python's os xattr functions.
@@ -211,88 +281,90 @@ def extract_xattrs(filepath, encoding="text", method="local_bin"):
         encoding (str): The encoding format for attribute values ('text', 'hex', or 'base64').
                         Default is 'text'.
         method (str): Extraction method: 'local_bin' (default, uses system getfattr utility)
-                      or 'python' (uses os.listxattr / os.getxattr).
+        or 'python' (uses os.listxattr / os.getxattr).
 
     Returns:
         dict: A dictionary mapping extended attribute names to their encoded values.
     """
-    xattrs = {}
+    xattrs = ""
 
     if method == "local_bin":
         try:
             attrs_raw_output = subprocess.run(
-                ["getfattr", "-d", "-m", "-", "-e", encoding, str(filepath)],
+                # ["getfattr", "-d", "-m", "-", "-e", encoding, str(filepath)],
+                ["getfattr", "-d", "-e", encoding, str(filepath)],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            if attrs_raw_output.returncode == 0:
-                for line in attrs_raw_output.stdout.splitlines():
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    if "=" in line:
-                        attr_name, val = line.split("=", 1)
-                        xattrs[attr_name.strip()] = val.strip()
-                return xattrs, attrs_raw_output
+            # if attrs_raw_output.returncode == 0:
+            #     for line in attrs_raw_output.stdout.splitlines():
+            #         line = line.strip()
+            #         if not line or line.startswith("#"):
+            #             continue
+            #         if "=" in line:
+            #             attr_name, val = line.split("=", 1)
+            #             xattrs[attr_name.strip()] = val.strip()
+            #     return xattrs
+            return xattrs
         except (OSError, subprocess.SubprocessError):
             pass
 
     if method == "python" or not xattrs:
-        xattrs = {}
+        xattrs = ""
         if not hasattr(os, "listxattr"):
             return xattrs
         try:
             attrs_raw_output = os.listxattr(filepath)
-            for attr in attrs_raw_output:
-                try:
-                    value = os.getxattr(filepath, attr)
-                    if encoding == "base64":
-                        xattrs[attr] = base64.b64encode(value).decode("ascii")
-                    elif encoding == "hex":
-                        xattrs[attr] = "0x" + value.hex()
-                    elif encoding == "text":
-                        xattrs[attr] = value.decode("utf-8", errors="replace")
-                    else:
-                        xattrs[attr] = str(value)
-                except OSError:
-                    continue
+
+            if encoding == "base64" or "hex" or "text":
+                xattrs = attrs_raw_output
+            #     # xattrs[attr] = base64.b64encode(value).decode("ascii")
+            # elif encoding == "hex":
+            #     xattrs = attrs_raw_output
+            #     # xattrs[attr] = "0x" + value.hex()
+            # elif encoding == "text":
+            #     xattrs = attrs_raw_output
+            # xattrs[attr] = value.decode("utf-8", errors="replace")
+
+            else:
+                xattrs = ""
+                # except OSError:
+                #    continue
         except OSError:
             pass
         return (xattrs, attrs_raw_output)
 
-    return (xattrs, attrs_raw_output)
+    return (xattrs, encoding)
 
 
 ##################################################################
 
 
-def extract_metadata(filepath):
+def metadata_extract(filepath):
     st = os.stat(filepath)
     ts = get_file_timestamps(filepath, st)
     meta = {
         "filename": os.path.basename(filepath),
         "path": os.path.abspath(filepath),
-        "cataloged_date": get_DS_ISO(),
-        "cataloged_timedate_ISO": get_TS_ISO(),
-        "cataloged_time_EPOCH": get_TS_epoch(),
+        "entry_date_ISO": get_DS_ISO(),
+        "entry_timedate_ISO": get_TS_ISO(),
+        "entry_timedate_EPOCH": get_TS_epoch(),
         "size": st.st_size,
-        "mtime": ts["mtime"],
-        "ctime": ts["ctime"],
-        "atime": ts["atime"],
+        "timedate_accessed": ts["atime"],
+        "timedate_birthtime": ts["birthtime"],
+        "timedate_creation": ts["ctime"],
+        "timedate_earliest": ts["earliest_time"],
+        "timedate_modified": ts["mtime"],
         "mode": st.st_mode,
-        "earliest_time": ts["earliest_time"],
-        "xattrs_txt": extract_xattrs(filepath, "text"),
-        "xattrs_hex": extract_xattrs(filepath, "hex"),
-        "xattrs_base64": extract_xattrs(filepath, "base64"),
-        "xattrs": extract_xattrs(filepath, "text", "python"),
+        "xattrs_base64": metadata_extract_xattrs(filepath, encoding="base64"),
+        "xattrs_hex": metadata_extract_xattrs(filepath, encoding="hex"),
+        "xattrs_text": metadata_extract_xattrs(filepath, encoding="text"),
+        "xattrs": metadata_extract_xattrs(filepath, "text", "python"),
     }
-    if ts["birthtime"] is not None:
-        meta["birthtime"] = ts["birthtime"]
+    # if ts["birthtime"] is not None:
+    #     meta["birthtime"] = ts["birthtime"]
     return meta
-
-
-#########################
 
 
 ##################################################################
@@ -358,7 +430,7 @@ def load_or_init_config(repo_root, args):
 
 
 ##################################################################
-def migrate_shards(repo_root, new_depth, fmt, suffix):
+def shards_migrate(repo_root, new_depth, fmt, suffix):
     for root, dirs, files in os.walk(repo_root):
         for file in files:
             if file.endswith(suffix) or file == CONFIG_FILE:
@@ -380,6 +452,14 @@ def migrate_shards(repo_root, new_depth, fmt, suffix):
 
 ##################################################################
 def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
+
+    ic(src)
+    ic(repo_root)
+    ic(cfg)
+    ic(args)
+    ic(registered_blobs)
+    # ic(src, repo_root, cfg, args, registered_blobs=None)
+
     if not os.path.isfile(src) or os.path.islink(src):
         return
     file_hash = calculate_hash(src, cfg["algo"])
@@ -387,10 +467,10 @@ def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
     os.makedirs(shard_dir, exist_ok=True)
     blob_path = os.path.join(shard_dir, file_hash)
     sidecar_path = f"{blob_path}{cfg['suffix']}"
-    meta = extract_metadata(src)
+    meta = metadata_extract(src)
     inst_id = hashlib.new(
         cfg["algo"],
-        f"{meta['path']}_{meta['mtime']}_{meta['size']}".encode("utf-8"),
+        f"{meta['path']}_{meta['timedate_modified']}_{meta['size']}".encode("utf-8"),
     ).hexdigest()
 
     #    print(f"Processing: {src} - {meta["size"]} \n")
@@ -579,6 +659,7 @@ def handle_dedup(src, blob_path, args, repo_root):
 ##################################################################
 def sidecar_write(sidecar_path, data, fmt="json"):
     if fmt == "json":
+        ic(data)
         content = json.dumps(data, indent=2)
         atomic_write(sidecar_path, content, is_bytes=False)
     else:
@@ -665,7 +746,7 @@ def sidecar_read(sidecar_path, fmt="json"):
 
 
 ##################################################################
-def parse_arguments():
+def parse_user_choices():
     parser = argparse.ArgumentParser(description="ezCAS Storage Utility")
     parser.add_argument("repo", help="Path to CAS Repository")
     parser.add_argument("files", nargs="*", help="Files to ingest")
@@ -787,11 +868,11 @@ def ingest_file_group(file_group, repo_root, cfg, args, registered_blobs=None):
 
 
 def main():
-    args = parse_arguments()
+    args = parse_user_choices()
     cfg = load_or_init_config(args.repo, args)
 
     if args.migrate_shards:
-        migrate_shards(args.repo, args.shard_depth, args.format, args.suffix)
+        shards_migrate(args.repo, args.shard_depth, args.format, args.suffix)
         cfg["shard_depth"] = args.shard_depth
         atomic_write(os.path.join(args.repo, CONFIG_FILE), json.dumps(cfg, indent=2))
         return
