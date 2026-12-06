@@ -6,3 +6,5 @@ CAS-command.txt
 .vscode
 tox.ini
 ezCAS-VERSIONSnotes.txt
+_bins
+.ARCHIVES.zip
