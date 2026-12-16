@@ -8,3 +8,5 @@ tox.ini
 ezCAS-VERSIONSnotes.txt
 _bins
 .ARCHIVES.zip
+__pycache__
+.pytest_cache

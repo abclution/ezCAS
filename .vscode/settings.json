@@ -30,5 +30,6 @@
     "python-hover.ui.showRaises": false,
     "git.autoRepositoryDetection": false,
     "git.repositoryScanIgnoredFolders": [],
-    "git.repositoryScanMaxDepth": 0
+    "git.repositoryScanMaxDepth": 0,
+    "antigravity.enableInlineDiff": true
 }

@@ -31,7 +31,15 @@ ic.disable()
 TS_ScriptStart = datetime.datetime.now(tz=get_localzone())
 # DEBUG = True
 DEBUG = False
+QUIET = False
 CONFIG_FILE = ".CAS_datastore.config"
+
+
+def emit(message, stream=None, quiet=None):
+    """Print status/warning output unless quiet mode is enabled."""
+    is_quiet = QUIET if quiet is None else bool(quiet)
+    if not is_quiet:
+        print(message, file=stream or sys.stdout)
 ###########################################################################################################################################
 
 ###########################################################################################################################################
@@ -305,6 +313,49 @@ def get_file_timestamps(filepath, st=None):
     }
 
 
+def build_origin_time_key(meta_or_ts):
+    """
+    Build a priority-ordered comparison tuple for earliest-origin selection:
+        (earliest_time, birthtime, mtime, ctime)
+
+    Ignores atime. Missing or non-positive timestamps map to +inf so valid
+    timestamps win tie-breakers. Supports both sidecar/metadata_extract dicts
+    and get_file_timestamps dicts.
+    """
+    def _valid(val):
+        if val is None:
+            return float("inf")
+        try:
+            f = float(val)
+            return f if f > 0 else float("inf")
+        except (TypeError, ValueError):
+            return float("inf")
+
+    birthtime = _valid(
+        meta_or_ts.get("timedate_birthtime")
+        if "timedate_birthtime" in meta_or_ts
+        else meta_or_ts.get("birthtime")
+    )
+    mtime = _valid(
+        meta_or_ts.get("timedate_modified")
+        if "timedate_modified" in meta_or_ts
+        else meta_or_ts.get("mtime")
+    )
+    ctime = _valid(
+        meta_or_ts.get("timedate_creation")
+        if "timedate_creation" in meta_or_ts
+        else meta_or_ts.get("ctime")
+    )
+    earliest = _valid(
+        meta_or_ts.get("timedate_earliest")
+        if "timedate_earliest" in meta_or_ts
+        else meta_or_ts.get("earliest_time")
+    )
+    if earliest == float("inf"):
+        earliest = min(birthtime, mtime, ctime)
+    return (earliest, birthtime, mtime, ctime)
+
+
 ###########################################################################################################################################
 
 
@@ -487,87 +538,138 @@ def metadata_extract(filepath):
 
 ###########################################################################################################################################
 @trace
-def set_immutability(filepath, enable=True):
+def set_immutability(filepath, enable=True, quiet=None):
 
     flag = "+i" if enable else "-i"
-    if sys.platform.startswith("linux"):
-        for cmd in (["chattr", flag, filepath], ["sudo", "-n", "chattr", flag, filepath]):
-            try:
-                res = subprocess.run(
-                    cmd,
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                if res.returncode == 0:
-                    return
-            except FileNotFoundError:
-                continue
+    if not sys.platform.startswith("linux"):
+        return False
+
+    last_err = ""
+    for cmd in (
+        ["chattr", flag, str(filepath)],
+        ["sudo", "-n", "chattr", flag, str(filepath)],
+    ):
+        try:
+            res = subprocess.run(
+                cmd,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0:
+                emit(f"[IMMUTABLE] {' '.join(cmd)}", quiet=quiet)
+                return True
+            last_err = (res.stderr or res.stdout or "").strip()
+        except FileNotFoundError:
+            last_err = f"{cmd[0]}: command not found"
+            continue
+
+    emit(
+        f"[WARN] Could not apply immutability (chattr {flag}) to {filepath}: "
+        f"{last_err or 'permission denied or unsupported filesystem'} "
+        f"(note: chattr requires root/sudo privileges)",
+        stream=sys.stderr,
+        quiet=quiet,
+    )
+    return False
 
 
 ###########################################################################################################################################
 @trace
-def perform_link(src, dst, mode):
+def perform_link(src, dst, mode, quiet=None):
 
     if mode == "reflink":
         try:
-            subprocess.run(
-                ["cp", "-a", "--reflink=always", src, dst],
+            res = subprocess.run(
+                ["cp", "-a", "--reflink=always", str(src), str(dst)],
                 check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
             )
+            emit(f"[LINK:reflink] {src} -> {dst}", quiet=quiet)
             return True
-        except subprocess.CalledProcessError:
+        except subprocess.CalledProcessError as exc:
+            err = (exc.stderr or exc.stdout or "").strip()
+            emit(
+                f"[WARN] Reflink failed for {src} -> {dst} ({err}); falling back to cp -a",
+                stream=sys.stderr,
+                quiet=quiet,
+            )
             try:
                 subprocess.run(
-                    ["cp", "-a", src, dst],
+                    ["cp", "-a", str(src), str(dst)],
                     check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
                 )
+                emit(f"[LINK:copy-fallback] {src} -> {dst}", quiet=quiet)
                 return True
-            except (subprocess.CalledProcessError, FileNotFoundError):
+            except (subprocess.CalledProcessError, FileNotFoundError) as exc2:
+                emit(
+                    f"[WARN] cp -a fallback failed ({exc2}); using shutil.copy2",
+                    stream=sys.stderr,
+                    quiet=quiet,
+                )
                 shutil.copy2(src, dst)
                 return True
         except FileNotFoundError:
+            emit(
+                f"[WARN] cp not found; using shutil.copy2 for {src} -> {dst}",
+                stream=sys.stderr,
+                quiet=quiet,
+            )
             shutil.copy2(src, dst)
             return True
     elif mode == "copy":
         try:
             subprocess.run(
-                ["cp", "-a", src, dst],
+                ["cp", "-a", str(src), str(dst)],
                 check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
             )
+            emit(f"[LINK:copy] {src} -> {dst}", quiet=quiet)
             return True
-        except (subprocess.CalledProcessError, FileNotFoundError):
+        except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+            emit(
+                f"[WARN] cp -a failed ({exc}); using shutil.copy2 for {src} -> {dst}",
+                stream=sys.stderr,
+                quiet=quiet,
+            )
             shutil.copy2(src, dst)
             return True
     elif mode == "move":
         try:
             subprocess.run(
-                ["mv", "-f", src, dst],
+                ["mv", "-f", str(src), str(dst)],
                 check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
             )
+            emit(f"[LINK:move] {src} -> {dst}", quiet=quiet)
             return True
-        except (subprocess.CalledProcessError, FileNotFoundError):
+        except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+            emit(
+                f"[WARN] mv -f failed ({exc}); using shutil.move for {src} -> {dst}",
+                stream=sys.stderr,
+                quiet=quiet,
+            )
             shutil.move(src, dst)
             return True
     elif mode == "hardlink":
         if os.path.lexists(dst):
             if os.path.exists(dst) and os.path.samefile(src, dst):
+                emit(f"[LINK:hardlink] {src} already linked to {dst}", quiet=quiet)
                 return True
             os.unlink(dst)
         os.link(src, dst)
+        emit(f"[LINK:hardlink] {src} -> {dst}", quiet=quiet)
         return True
     elif mode == "symlink":
         if os.path.lexists(dst):
             os.unlink(dst)
         os.symlink(os.path.abspath(src), dst)
+        emit(f"[LINK:symlink] {dst} -> {os.path.abspath(src)}", quiet=quiet)
         return True
     return False
 
@@ -638,21 +740,9 @@ def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
 
     if not os.path.isfile(src) or os.path.islink(src):
         return
-    file_hash = calculate_hash(src, cfg["algo"])
-    shard_dir = get_shard_dir(repo_root, file_hash, cfg["shard_depth"])
-    os.makedirs(shard_dir, exist_ok=True)
-    blob_path = os.path.join(shard_dir, file_hash)
-    sidecar_path = f"{blob_path}{cfg['suffix']}"
     meta = metadata_extract(src)
-    inst_id = hashlib.new(
-        cfg["algo"],
-        f"{meta['path']}_{meta['timedate_modified']}_{meta['size']}".encode("utf-8"),
-    ).hexdigest()
-
-    #    print(f"Processing: {src} - {meta["size"]} \n")
-
     if meta["size"] == 0:
-        print(f"Skipping: {src} because filesize is {meta['size']} \n")
+        emit(f"[SKIP] {src} (filesize is 0 bytes)")
 
         log_and_script(
             "skipped",
@@ -661,8 +751,21 @@ def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
             repo_root,
         )
         return
+
+    file_hash = calculate_hash(src, cfg["algo"])
+    shard_dir = get_shard_dir(repo_root, file_hash, cfg["shard_depth"])
+    os.makedirs(shard_dir, exist_ok=True)
+    blob_path = os.path.join(shard_dir, file_hash)
+    sidecar_path = f"{blob_path}{cfg['suffix']}"
+    inst_id = hashlib.new(
+        cfg["algo"],
+        f"{meta['path']}_{meta['timedate_modified']}_{meta['size']}".encode("utf-8"),
+    ).hexdigest()
+
+    if False:
+        pass
     else:
-        ic(print(f"Processing: {src} - {meta['size']} \n"))
+        emit(f"[PROCESS] {src} ({meta['size']} bytes)")
         sidecar_data = sidecar_read(sidecar_path, cfg["format"]) or {
             "hash": file_hash,
             "algorithm": cfg["algo"],
@@ -674,6 +777,15 @@ def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
         quoted_shard = shlex.quote(shard_dir)
         quoted_abs_src = shlex.quote(os.path.abspath(src))
         force = getattr(args, "force", False)
+        quiet = getattr(args, "quiet", QUIET)
+
+        def chattr_shell_cmd(flag):
+            if quiet:
+                return f"chattr {flag} {quoted_blob} 2>/dev/null || sudo -n chattr {flag} {quoted_blob} 2>/dev/null || true"
+            return (
+                f"chattr {flag} {quoted_blob} || sudo -n chattr {flag} {quoted_blob} || "
+                f"echo {shlex.quote(f'[WARN] chattr {flag} failed on {blob_path} (requires root/sudo or supported FS)')} >&2"
+            )
 
         is_registered = registered_blobs is not None and file_hash in registered_blobs
         blob_exists = os.path.lexists(blob_path) or is_registered
@@ -685,9 +797,14 @@ def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
 
             cmds = [f"mkdir -p {quoted_shard}"]
             if args.link_mode == "reflink":
-                cmds.append(
-                    f"cp -a --reflink=always {quoted_src} {quoted_blob} 2>/dev/null || cp -a {quoted_src} {quoted_blob}"
-                )
+                if quiet:
+                    cmds.append(
+                        f"cp -a --reflink=always {quoted_src} {quoted_blob} 2>/dev/null || cp -a {quoted_src} {quoted_blob}"
+                    )
+                else:
+                    cmds.append(
+                        f"cp -a --reflink=always {quoted_src} {quoted_blob} || cp -a {quoted_src} {quoted_blob}"
+                    )
             elif args.link_mode == "copy":
                 cmds.append(f"cp -a {quoted_src} {quoted_blob}")
             elif args.link_mode == "move":
@@ -698,14 +815,18 @@ def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
                 cmds.append(f"ln -s {quoted_abs_src} {quoted_blob}")
 
             if args.link_mode != "symlink":
-                cmds.append(f"chattr +i {quoted_blob} 2>/dev/null || true")
+                cmds.append(chattr_shell_cmd("+i"))
 
             sidecar_write(sidecar_path, sidecar_data, cfg["format"])
+            ingest_msg = (
+                f"Ingested new blob: {file_hash} from {src}"
+                + (" [FORCED]" if force else " [SCRIPTED]")
+            )
+            emit(f"[INGEST] {ingest_msg}")
             log_and_script(
                 "ingest",
                 cmds,
-                f"Ingested new blob: {file_hash} from {src}"
-                + (" [FORCED]" if force else " [SCRIPTED]"),
+                ingest_msg,
                 repo_root,
             )
             if force:
@@ -713,43 +834,39 @@ def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
                 if args.link_mode != "symlink":
                     set_immutability(blob_path, True)
         else:
-            existing_earliest_time = None
+            existing_origin_key = None
             if sidecar_data and "instances" in sidecar_data:
-                inst_times = []
-                for inst in sidecar_data["instances"].values():
-                    t = (
-                        inst.get("timedate_earliest")
-                        or inst.get("timedate_birthtime")
-                        or inst.get("timedate_modified")
-                        or inst.get("earliest_time")
-                        or inst.get("birthtime")
-                        or inst.get("mtime")
-                    )
-                    if t is not None:
-                        try:
-                            inst_times.append(float(t))
-                        except (TypeError, ValueError):
-                            pass
-                if inst_times:
-                    existing_earliest_time = min(inst_times)
-            if existing_earliest_time is None and os.path.exists(blob_path):
-                existing_earliest_time = get_file_timestamps(blob_path)["earliest_time"]
-            new_file_earliest = meta.get("timedate_earliest", meta["timedate_modified"])
-            if existing_earliest_time is None:
-                existing_earliest_time = new_file_earliest
+                inst_keys = [
+                    build_origin_time_key(inst)
+                    for inst in sidecar_data["instances"].values()
+                ]
+                if inst_keys:
+                    existing_origin_key = min(inst_keys)
+            if existing_origin_key is None and os.path.exists(blob_path):
+                existing_origin_key = build_origin_time_key(
+                    get_file_timestamps(blob_path)
+                )
+            new_origin_key = build_origin_time_key(meta)
+            if existing_origin_key is None:
+                existing_origin_key = new_origin_key
 
             sidecar_data["instances"][inst_id] = meta
 
             replaced_origin = False
-            if new_file_earliest < existing_earliest_time:
+            if new_origin_key < existing_origin_key:
                 replaced_origin = True
                 origin_cmds = []
                 if args.link_mode != "symlink":
-                    origin_cmds.append(f"chattr -i {quoted_blob} 2>/dev/null || true")
+                    origin_cmds.append(chattr_shell_cmd("-i"))
                 if args.link_mode == "reflink":
-                    origin_cmds.append(
-                        f"cp -a --reflink=always {quoted_src} {quoted_blob} 2>/dev/null || cp -a {quoted_src} {quoted_blob}"
-                    )
+                    if quiet:
+                        origin_cmds.append(
+                            f"cp -a --reflink=always {quoted_src} {quoted_blob} 2>/dev/null || cp -a {quoted_src} {quoted_blob}"
+                        )
+                    else:
+                        origin_cmds.append(
+                            f"cp -a --reflink=always {quoted_src} {quoted_blob} || cp -a {quoted_src} {quoted_blob}"
+                        )
                 elif args.link_mode == "copy":
                     origin_cmds.append(f"cp -a {quoted_src} {quoted_blob}")
                 elif args.link_mode == "move":
@@ -759,12 +876,21 @@ def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
                 elif args.link_mode == "symlink":
                     origin_cmds.append(f"ln -sf {quoted_abs_src} {quoted_blob}")
                 if args.link_mode != "symlink":
-                    origin_cmds.append(f"chattr +i {quoted_blob} 2>/dev/null || true")
+                    origin_cmds.append(chattr_shell_cmd("+i"))
 
+                origin_msg = (
+                    f"Updated origin for\n{file_hash} with\n {src}\n"
+                    f"  -[existing key (earliest, birth, mtime, ctime): {existing_origin_key}]\n"
+                    f"  -[new key      (earliest, birth, mtime, ctime): {new_origin_key}]"
+                )
+                emit(
+                    f"[ORIGIN] Updated earliest origin for {file_hash} <- {src} "
+                    f"({new_origin_key} < {existing_origin_key})"
+                )
                 log_and_script(
-                    f"duplicates-with-earlier-origin//{file_hash}",
+                    "duplicates-with-earlier-origin",
                     origin_cmds,
-                    f"Updated origin for\n{file_hash} with\n {src}\n  -[existing earliest: {existing_earliest_time}]\n  -[new file earliest: {new_file_earliest}] ",
+                    origin_msg,
                     repo_root,
                 )
                 if force:
@@ -773,13 +899,22 @@ def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
                     perform_link(src, blob_path, args.link_mode)
                     if args.link_mode != "symlink":
                         set_immutability(blob_path, True)
+            else:
+                emit(
+                    f"[ORIGIN:keep] Keeping existing origin for {file_hash} "
+                    f"(existing={existing_origin_key} <= new={new_origin_key} for {src})"
+                )
 
             sidecar_write(sidecar_path, sidecar_data, cfg["format"])
-            if replaced_origin and args.link_mode == "symlink":
+            if replaced_origin:
+                skip_msg = (
+                    f"Pruned {src} from dedup: promoted to earliest origin for {file_hash}"
+                )
+                emit(f"[DEDUP:skip] {skip_msg}")
                 log_and_script(
                     "dedup",
                     [],
-                    f"Skipped dedup for {src}: blob symlink now points to this file as earliest origin",
+                    skip_msg,
                     repo_root,
                 )
             else:
@@ -800,67 +935,63 @@ def handle_dedup(src, blob_path, args, repo_root):
     if os.path.exists(src) and os.path.exists(blob_path):
         try:
             if os.path.samefile(src, blob_path):
+                msg = f"Skipped dedup for {src}: already references CAS blob {blob_path}"
+                emit(f"[DEDUP:skip] {msg}")
                 log_and_script(
                     "dedup",
                     [],
-                    f"Skipped dedup for {src}: already references CAS blob {blob_path}",
+                    msg,
                     repo_root,
                 )
                 return
-        except OSError:
-            pass
+        except OSError as exc:
+            emit(f"[WARN] samefile check failed for {src}: {exc}", stream=sys.stderr)
 
     if mode == "ignore":
-        log_and_script(
-            "dedup", [], f"Duplicate found for {src}. Action: Ignore", repo_root
-        )
+        msg = f"Duplicate found for {src}. Action: Ignore"
+        emit(f"[DEDUP:ignore] {msg}")
+        log_and_script("dedup", [], msg, repo_root)
     elif mode == "delete":
         cmds.append(f"rm -vf {quoted_src}")
-        log_and_script(
-            "dedup",
-            cmds,
-            f"Duplicate found for {src}. Action: Delete"
-            + (" [FORCED]" if force else " [SCRIPTED]"),
-            repo_root,
+        msg = f"Duplicate found for {src}. Action: Delete" + (
+            " [FORCED]" if force else " [SCRIPTED]"
         )
+        emit(f"[DEDUP:delete] {msg}")
+        log_and_script("dedup", cmds, msg, repo_root)
         if force:
             try:
                 if os.path.lexists(src):
                     os.remove(src)
-            except OSError:
-                pass
+            except OSError as exc:
+                emit(f"[WARN] Failed to delete {src}: {exc}", stream=sys.stderr)
     elif mode == "hardlink":
         cmds.append(f"ln -vf {quoted_blob} {quoted_src}")
-        log_and_script(
-            "dedup",
-            cmds,
-            f"Duplicate found for {src}. Action: Hardlink"
-            + (" [FORCED]" if force else " [SCRIPTED]"),
-            repo_root,
+        msg = f"Duplicate found for {src}. Action: Hardlink" + (
+            " [FORCED]" if force else " [SCRIPTED]"
         )
+        emit(f"[DEDUP:hardlink] {msg}")
+        log_and_script("dedup", cmds, msg, repo_root)
         if force:
             try:
                 if os.path.lexists(src):
                     os.remove(src)
                 os.link(blob_path, src)
-            except OSError:
-                pass
+            except OSError as exc:
+                emit(f"[WARN] Failed to hardlink {src} -> {blob_path}: {exc}", stream=sys.stderr)
     elif mode == "softlink":
         cmds.append(f"ln -sf {quoted_blob} {quoted_src}")
-        log_and_script(
-            "dedup",
-            cmds,
-            f"Duplicate found for {src}. Action: Softlink"
-            + (" [FORCED]" if force else " [SCRIPTED]"),
-            repo_root,
+        msg = f"Duplicate found for {src}. Action: Softlink" + (
+            " [FORCED]" if force else " [SCRIPTED]"
         )
+        emit(f"[DEDUP:softlink] {msg}")
+        log_and_script("dedup", cmds, msg, repo_root)
         if force:
             try:
                 if os.path.lexists(src):
                     os.remove(src)
                 os.symlink(abs_blob, src)
-            except OSError:
-                pass
+            except OSError as exc:
+                emit(f"[WARN] Failed to softlink {src} -> {abs_blob}: {exc}", stream=sys.stderr)
 
 
 ###########################################################################################################################################
@@ -999,6 +1130,12 @@ def parse_user_choices():
     )
     parser.add_argument("--shard-depth", type=int, default=2)
     parser.add_argument("--migrate-shards", action="store_true")
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress normal status, command, and warning output across all modules",
+    )
     return parser.parse_args()
 
 
@@ -1045,7 +1182,7 @@ def group_and_sort_targets(targets, repo_root=None):
     # Skip zero-byte filegroup
     if 0 in size_groups:
         zero_files = size_groups.pop(0)
-        print(f"Skipping {len(zero_files)} zero-byte file(s) in zero-size group\n")
+        emit(f"[SKIP] Skipping {len(zero_files)} zero-byte file(s) in zero-size group")
         if repo_root:
             log_and_script(
                 "skipped",
@@ -1055,13 +1192,13 @@ def group_and_sort_targets(targets, repo_root=None):
                 repo_root,
             )
 
-    def get_safe_earliest_time(filepath):
-        return get_file_timestamps(filepath)["earliest_time"]
+    def get_safe_origin_key(filepath):
+        return build_origin_time_key(get_file_timestamps(filepath))
 
     sorted_groups = []
     for sz in sorted(size_groups.keys()):
         files = size_groups[sz]
-        files.sort(key=get_safe_earliest_time)
+        files.sort(key=get_safe_origin_key)
         sorted_groups.append((sz, files))
 
     return sorted_groups
@@ -1106,11 +1243,14 @@ def ingest_file_group(file_group, repo_root, cfg, args, registered_blobs=None):
 ###########################################################################################################################################
 @trace
 def main():
+    global QUIET
 
     args = parse_user_choices()
+    QUIET = bool(args.quiet)
     cfg = load_or_init_config(args.repo, args)
 
     if args.migrate_shards:
+        emit(f"[MIGRATE] Migrating shards in {args.repo} to depth {args.shard_depth}")
         shards_migrate(args.repo, args.shard_depth, args.format, args.suffix)
         cfg["shard_depth"] = args.shard_depth
         atomic_write(os.path.join(args.repo, CONFIG_FILE), json.dumps(cfg, indent=2))

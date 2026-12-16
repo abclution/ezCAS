@@ -316,37 +316,215 @@ def test_multirun_earlier_origin_replacement(tmp_path: Path, link_mode: str, ded
     file_hash = sha_of(payload)
     blob = expected_blob_path(repo, file_hash)
 
+    print(f"\n=== TEST DIR: {tmp_path} (link={link_mode}, dedup={dedup_mode}) ===")
+
     # Run 1: ingest newer file A
     file_a = make_file(tmp_path / "run1_newer.bin", payload, mtime=1700000000.0)
+    print(f"[STEP 1] Created {file_a} (mtime=1700000000.0)")
     r1 = run_cli(repo, file_a, "--force", "--link-mode", link_mode, "--dedup-mode", dedup_mode, "--format", "json")
+    print(f"[RUN 1 STDOUT]\n{r1.stdout.strip()}")
     assert r1.returncode == 0, r1.stderr
     assert os.path.lexists(blob)
 
     # Run 2: ingest older file C -> must trigger earlier-origin replacement safely
     file_c = make_file(tmp_path / "run2_older.bin", payload, mtime=1500000000.0)
+    print(f"[STEP 2] Created {file_c} (mtime=1500000000.0)")
     r2 = run_cli(repo, file_c, "--force", "--link-mode", link_mode, "--dedup-mode", dedup_mode, "--format", "json")
+    print(f"[RUN 2 STDOUT]\n{r2.stdout.strip()}")
     assert r2.returncode == 0, r2.stderr
 
     # Verify earlier-origin log was written
     origin_logs = list((repo / "__archived_sets").rglob("*duplicates-with-earlier-origin*.log"))
+    origin_scripts = list((repo / "__archived_sets").rglob("*duplicates-with-earlier-origin*.sh"))
+    print(f"[RESULT] blob={blob}")
+    print(f"[RESULT] origin_logs={origin_logs}")
+    print(f"[RESULT] origin_scripts={origin_scripts}")
     assert origin_logs, "Expected duplicates-with-earlier-origin log entry"
 
     # Blob must remain valid and readable (never dangling or circular!)
     assert os.path.lexists(blob)
     assert blob.read_bytes() == payload
 
+    # Earlier-origin file_c is pruned from regular dedup (treated as new origin, not a duplicate)
     if link_mode == "symlink":
-        # Blob now points to file_c; file_c MUST NOT have been deleted or turned into a circular link
         assert blob.is_symlink()
         assert Path(os.readlink(blob)) == file_c.resolve()
         assert file_c.is_file() and not file_c.is_symlink()
     elif link_mode == "move":
-        if dedup_mode == "hardlink":
-            assert file_c.is_file() and file_c.stat().st_ino == blob.stat().st_ino
-        elif dedup_mode == "softlink":
-            assert file_c.is_symlink() and file_c.read_bytes() == payload
-        else:
-            assert not os.path.lexists(file_c)
+        assert not os.path.lexists(file_c)
+    else:  # copy or hardlink
+        assert file_c.is_file() and not file_c.is_symlink()
+
+
+def test_unified_earlier_origin_log_and_script_for_multiple_blobs(tmp_path: Path):
+    """Multiple earlier-origin blobs in one run must share a single unified log & script."""
+    repo = tmp_path / "repo"
+    p1 = b"first-blob-content" * 10
+    p2 = b"second-blob-content" * 10
+
+    a1 = make_file(tmp_path / "r1_a.bin", p1, mtime=1700000000.0)
+    a2 = make_file(tmp_path / "r1_b.bin", p2, mtime=1700000000.0)
+    r1 = run_cli(repo, a1, a2, "--force", "--link-mode", "copy")
+    assert r1.returncode == 0, r1.stderr
+
+    c1 = make_file(tmp_path / "r2_a_older.bin", p1, mtime=1500000000.0)
+    c2 = make_file(tmp_path / "r2_b_older.bin", p2, mtime=1500000000.0)
+    r2 = run_cli(repo, c1, c2, "--link-mode", "copy", "--dedup-mode", "delete")
+    assert r2.returncode == 0, r2.stderr
+
+    origin_dirs = [
+        p
+        for p in (repo / "__archived_sets").rglob("duplicates-with-earlier-origin")
+        if p.is_dir()
+    ]
+    assert len(origin_dirs) == 1
+    origin_logs = list(origin_dirs[0].rglob("*.log"))
+    origin_scripts = list(origin_dirs[0].rglob("*.sh"))
+    assert len(origin_logs) == 1, f"Expected 1 unified log, found {origin_logs}"
+    assert len(origin_scripts) == 1, f"Expected 1 unified script, found {origin_scripts}"
+    # No per-hash subdirectories under duplicates-with-earlier-origin
+    subdirs = [p for p in origin_dirs[0].iterdir() if p.is_dir()]
+    assert subdirs == [], f"Unexpected per-hash subdirs: {subdirs}"
+
+
+@pytest.mark.parametrize("dedup_first", [True, False], ids=["dedup_then_origin", "origin_then_dedup"])
+def test_scripted_earlier_origin_pruned_from_dedup_order_independent(tmp_path: Path, dedup_first: bool):
+    """
+    In scripted mode, earlier-origin files are pruned from dedup so running dedup.sh
+    before or after duplicates-with-earlier-origin.sh never deletes the earlier origin
+    and never throws a missing-file error.
+    """
+    repo = tmp_path / "repo"
+    payload = b"order-independent-earlier-origin-payload" * 16
+    blob = expected_blob_path(repo, sha_of(payload))
+
+    # Run 1 (forced): ingest newer file A
+    file_a = make_file(tmp_path / "a_newer.bin", payload, mtime=1700000000.0)
+    print(f"\n=== TEST DIR: {tmp_path} (dedup_first={dedup_first}) ===")
+    print(f"[STEP 1] Created {file_a} (mtime=1700000000.0)")
+    r1 = run_cli(repo, file_a, "--force", "--link-mode", "copy")
+    print(f"[RUN 1 STDOUT]\n{r1.stdout.strip()}")
+    assert r1.returncode == 0, r1.stderr
+
+    # Run 2 (scripted): ingest older file C AND another newer duplicate D
+    file_c = make_file(tmp_path / "c_older.bin", payload, mtime=1500000000.0)
+    file_d = make_file(tmp_path / "d_newest.bin", payload, mtime=1750000000.0)
+    print(f"[STEP 2] Created {file_c} (mtime=1500000000.0) and {file_d} (mtime=1750000000.0)")
+    r2 = run_cli(repo, file_c, file_d, "--link-mode", "move", "--dedup-mode", "delete")
+    print(f"[RUN 2 STDOUT]\n{r2.stdout.strip()}")
+    assert r2.returncode == 0, r2.stderr
+
+    origin_scripts = sorted((repo / "__archived_sets").rglob("*duplicates-with-earlier-origin*.sh"))
+    dedup_scripts = sorted((repo / "__archived_sets").rglob("*__dedup.sh"))
+    print(f"[SCRIPTS] origin_scripts={origin_scripts}")
+    print(f"[SCRIPTS] dedup_scripts={dedup_scripts}")
+    assert len(origin_scripts) == 1
+    assert len(dedup_scripts) == 1
+
+    # Ensure file_c is NOT in dedup.sh, while file_d IS
+    dedup_text = dedup_scripts[0].read_text(encoding="utf-8")
+    assert "c_older.bin" not in dedup_text
+    assert "d_newest.bin" in dedup_text
+
+    run_order = (
+        [dedup_scripts[0], origin_scripts[0]]
+        if dedup_first
+        else [origin_scripts[0], dedup_scripts[0]]
+    )
+    for script in run_order:
+        res = subprocess.run(["bash", str(script)], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"{script} failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}"
+
+    # Verify final state: blob updated from file_c (moved), file_d deleted
+    assert blob.is_file()
+    assert abs(blob.stat().st_mtime - 1500000000.0) < 1e-3
+    assert not os.path.lexists(file_c)
+    assert not os.path.lexists(file_d)
+
+
+def test_noisy_by_default_and_quiet_flag(tmp_path: Path):
+    """Output should be noisy by default (including chattr warnings) and silent with -q/--quiet."""
+    repo_noisy = tmp_path / "repo_noisy"
+    repo_quiet = tmp_path / "repo_quiet"
+    f1 = make_file(tmp_path / "f1.bin", b"noisy test payload")
+    f2 = make_file(tmp_path / "f2.bin", b"quiet test payload")
+
+    res_noisy = run_cli(repo_noisy, f1, "--force", "--link-mode", "copy")
+    assert res_noisy.returncode == 0
+    assert "[PROCESS]" in res_noisy.stdout
+    assert "[INGEST]" in res_noisy.stdout
+    # On tmpfs / non-root, chattr cannot silently fail anymore
+    assert ("chattr" in res_noisy.stderr.lower()) or ("[IMMUTABLE]" in res_noisy.stdout)
+
+    res_quiet = run_cli(repo_quiet, f2, "--force", "--link-mode", "copy", "--quiet")
+    assert res_quiet.returncode == 0
+    assert res_quiet.stdout == ""
+    assert res_quiet.stderr == ""
+
+
+def test_origin_time_key_priority_tiebreaking_and_ignores_atime():
+    """
+    Validates Option 2 priority-ordered tuple: (earliest, birthtime, mtime, ctime),
+    ignoring atime and mapping None/0 to +inf.
+    """
+    k = ezcas.build_origin_time_key
+
+    # 1. Earliest overall wins first
+    a = {"timedate_earliest": 100.0, "timedate_birthtime": 300.0, "timedate_modified": 100.0, "timedate_creation": 300.0, "timedate_accessed": 999.0}
+    b = {"timedate_earliest": 200.0, "timedate_birthtime": 200.0, "timedate_modified": 200.0, "timedate_creation": 200.0, "timedate_accessed": 1.0}
+    assert k(a) < k(b)
+
+    # 2. Same earliest -> earlier birthtime wins (and valid birthtime beats None)
+    b1 = {"timedate_earliest": 100.0, "timedate_birthtime": 150.0, "timedate_modified": 100.0, "timedate_creation": 200.0}
+    b2 = {"timedate_earliest": 100.0, "timedate_birthtime": 250.0, "timedate_modified": 100.0, "timedate_creation": 200.0}
+    b_none = {"timedate_earliest": 100.0, "timedate_birthtime": None, "timedate_modified": 100.0, "timedate_creation": 200.0}
+    assert k(b1) < k(b2) < k(b_none)
+
+    # 3. Same earliest & birthtime -> earlier mtime wins
+    m1 = {"timedate_earliest": 100.0, "timedate_birthtime": 100.0, "timedate_modified": 120.0, "timedate_creation": 200.0}
+    m2 = {"timedate_earliest": 100.0, "timedate_birthtime": 100.0, "timedate_modified": 130.0, "timedate_creation": 150.0}
+    assert k(m1) < k(m2)
+
+    # 4. Same earliest, birthtime, mtime -> earlier ctime wins
+    c1 = {"timedate_earliest": 100.0, "timedate_birthtime": 100.0, "timedate_modified": 100.0, "timedate_creation": 180.0}
+    c2 = {"timedate_earliest": 100.0, "timedate_birthtime": 100.0, "timedate_modified": 100.0, "timedate_creation": 190.0}
+    assert k(c1) < k(c2)
+
+    # 5. atime is completely ignored
+    at1 = {"timedate_earliest": 100.0, "timedate_birthtime": 100.0, "timedate_modified": 100.0, "timedate_creation": 100.0, "timedate_accessed": 5.0}
+    at2 = {"timedate_earliest": 100.0, "timedate_birthtime": 100.0, "timedate_modified": 100.0, "timedate_creation": 100.0, "timedate_accessed": 999999.0}
+    assert k(at1) == k(at2)
+
+
+def test_same_mtime_tiebreak_by_earlier_ctime_triggers_earlier_origin(tmp_path: Path):
+    """
+    Simulates cp -a copy vs original: both files share the exact same mtime (2018),
+    but original was created earlier (earlier ctime/birthtime). Run 1 ingests the
+    newer copy; Run 2 ingests the original -> must trigger duplicates-with-earlier-origin.
+    """
+    import time
+
+    repo = tmp_path / "repo"
+    payload = b"same-mtime-tiebreak-payload" * 16
+    shared_mtime = 1514764800.0  # 2018-01-01 00:00:00 UTC
+
+    # Create original first, then wait briefly so copy gets a strictly later ctime/birthtime
+    orig = make_file(tmp_path / "original.bin", payload, mtime=shared_mtime)
+    time.sleep(0.05)
+    copy_later = make_file(tmp_path / "copied_later.bin", payload, mtime=shared_mtime)
+    assert orig.stat().st_ctime < copy_later.stat().st_ctime
+
+    # Run 1: ingest the later copy
+    r1 = run_cli(repo, copy_later, "--force", "--link-mode", "copy", "--format", "json")
+    assert r1.returncode == 0, r1.stderr
+
+    # Run 2: ingest the earlier original (same mtime, earlier ctime/birthtime)
+    r2 = run_cli(repo, orig, "--force", "--link-mode", "copy", "--format", "json")
+    assert r2.returncode == 0, r2.stderr
+    assert "[ORIGIN]" in r2.stdout
+
+    origin_logs = list((repo / "__archived_sets").rglob("*duplicates-with-earlier-origin*.log"))
+    assert len(origin_logs) == 1
 
 
 def test_idempotent_rerun_hardlink_does_not_destroy_source(tmp_path: Path):

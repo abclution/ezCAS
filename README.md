@@ -69,6 +69,7 @@ python3 ezCAS.v.GEM.CUR.dev.py /cas/repo --migrate-shards --shard-depth 3
 | `--suffix` | `.known-as` | Sidecar filename suffix (persisted in `.CAS_datastore.config`). |
 | `--shard-depth` | `2` | Number of 2-hex-char directory levels (e.g., `ab/cd/<hash>`). |
 | `--migrate-shards` | `False` | Re-shard existing blobs & sidecars to `--shard-depth` and update `.CAS_datastore.config`. |
+| `-q`, `--quiet` | `False` | Suppress normal status, command, and warning output (including `chattr` warnings). Output is noisy by default. |
 
 > \[!NOTE\]
 > Repository settings (`algo`, `shard_depth`, `format`, `suffix`) are saved to `<repo>/.CAS_datastore.config` on first initialization and automatically enforced on subsequent runs so a repository stays internally consistent.
@@ -151,8 +152,8 @@ For two identical files `A` (older, canonical origin) and `B` (newer, duplicate)
 
 | Edge Case / Hazard | Risk Without Safeguard | Implemented Workaround in `ezCAS` |
 |----|----|----|
-| **Earlier-origin duplicate in** `symlink` mode (`Run 1: A`, `Run 2: C` older than `A`) + `dedup=delete|softlink|hardlink` | `blob` is re-pointed to `C`, and then `handle_dedup` deletes or replaces `C` — creating a **dangling or circular symlink** and causing **data loss**. | When `link_mode == "symlink"` and a file replaces the blob as the new earliest origin, `handle_dedup` is skipped for that file and logged. |
-| **Earlier-origin duplicate in** `move` mode + `dedup=hardlink|softlink` | `C` is moved to `blob`, so `C` no longer exists when `handle_dedup` calls `os.remove(src)`, causing `FileNotFoundError` and skipping link creation. | `handle_dedup` checks `os.path.lexists(src)` before unlinking, then cleanly creates the requested hardlink/softlink back to `blob`. |
+| **Earlier-origin duplicate** (`Run 1: A`, `Run 2: C` older than `A`) + any `--dedup-mode` | Running `dedup.sh` before `duplicates-with-earlier-origin.sh` could delete `C` before its earlier metadata is captured; running `duplicates-with-earlier-origin.sh` first in `move` mode would leave `dedup.sh` failing with missing-file errors; in `symlink` mode it would create dangling/circular symlinks. | Earlier-origin files are **pruned from regular `dedup`** (treated consistently with initial origin ingestion). All earlier-origin updates in a run are written to a **single unified** `duplicates-with-earlier-origin` log and `.sh` script. |
+| **Non-root / unsupported FS `chattr` failures** | `chattr +i/-i` requires root/sudo and previously failed silently with stderr hidden. | Output is **noisy by default**: `ezCAS` (and generated `.sh` scripts) explicitly warn on `stderr` when `chattr` cannot be applied. Pass `-q` / `--quiet` to suppress output across all modules. |
 | **Idempotent re-run on already-hardlinked sources** (`hardlink` + `dedup=delete`) | Re-ingesting a file that already shares an inode with `blob` could delete the source file. | `handle_dedup` checks `os.path.samefile(src, blob_path)` and skips destructive dedup if `src` already references the CAS blob. |
 | **Duplicate relative & absolute CLI paths** (`./file` and `/abs/path/file`) | Same file processed twice in one run, treating the second path as a duplicate of itself. | All target paths are normalized with `os.path.abspath()` before deduplicating the target set. |
 | **Zero-byte files & symlink inputs** | Polluting CAS with empty blobs or following symlinks into loops. | Zero-byte files are skipped as a group and logged under `skipped`; symlink inputs are skipped via `os.path.islink()`. |
@@ -165,10 +166,11 @@ For two identical files `A` (older, canonical origin) and `B` (newer, duplicate)
 
 ## Testing & Validation
 
-The project includes a 78-test `pytest` suite in [tests/test_ezcas.py](tests/test_ezcas.py) covering:
+The project includes an 82-test `pytest` suite in [tests/test_ezcas.py](tests/test_ezcas.py) covering:
 
 * All **40** `link-mode` (5) × `dedup-mode` (4) × `force`/`scripted` (2) combinations (including executing generated `.sh` scripts and verifying parity with `--force`).
-* All **16** multi-run earlier-origin replacement combinations.
+* All **16** multi-run earlier-origin replacement combinations, plus unified earlier-origin script generation and order-independent `dedup.sh` / `duplicates-with-earlier-origin.sh` execution.
+* Noisy default output (including `chattr` warnings) vs `-q` / `--quiet` suppression.
 * Input discovery (`-r`, non-recursive, symlinks, zero-byte files, duplicate normalized paths, special/Unicode filenames).
 * ZFS `reflink` metadata preservation, XML/JSON sidecar round-trips, and `setfattr`/`setfacl` restore validation.
 * Algorithm (`sha256`/`sha512`), shard depth (`0–3`), `.CAS_datastore.config` persistence, and `--migrate-shards`.
@@ -176,7 +178,7 @@ The project includes a 78-test `pytest` suite in [tests/test_ezcas.py](tests/tes
 ### Running the Suite
 
 ```bash
-# Run all 78 tests with verbose output
+# Run all 82 tests with verbose output
 pytest -v tests/test_ezcas.py
 
 # Filter to specific scenarios by keyword
