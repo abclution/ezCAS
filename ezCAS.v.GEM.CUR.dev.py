@@ -26,14 +26,14 @@ from tzlocal import get_localzone
 
 ###########################################################################################################################################
 # TODO
-# REMOVE AGAIN ANY ENCODE/DECODE OF METADATA DUMPS
-# ADJUST ALGORITHM FOR INSTANCES TO INCLUDE MORE METADATA
+# DONE REMOVE AGAIN ANY ENCODE/DECODE OF METADATA DUMPS
+# ADJUST ALGORITHM FOR INSTANCES TO INCLUDE MORE METADATA, edit to meta-path meta timedate_earliest-and--size
 ###########################################################################################################################################
 
 ###########################################################################################################################################
 
 # DEBUG = True
-DEBUG = False
+DEBUG = True
 
 QUIET = False
 # QUIET = True
@@ -371,7 +371,7 @@ def metadata_extract_xattrs(filepath, encoding="text"):
     """
     try:
         res = subprocess.run(
-            ["getfattr", "--dump", "-e", str(encoding), str(filepath)],
+            ["getfattr", "--dump", "-e", str(encoding), shlex.quote(str(filepath))],
             capture_output=True,
             text=True,
             check=False,
