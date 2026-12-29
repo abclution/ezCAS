@@ -24,17 +24,28 @@ from pathlib import Path
 from icecream import ic
 from tzlocal import get_localzone
 
-ic.disable()
+###########################################################################################################################################
+# TODO
+# REMOVE AGAIN ANY ENCODE/DECODE OF METADATA DUMPS
+# ADJUST ALGORITHM FOR INSTANCES TO INCLUDE MORE METADATA
+###########################################################################################################################################
 
+###########################################################################################################################################
 
-# TS_ScriptStart = datetime.datetime.now()
-TS_ScriptStart = datetime.datetime.now(tz=get_localzone())
 # DEBUG = True
-DEBUG = True
+DEBUG = False
+
 QUIET = False
+# QUIET = True
+
 CONFIG_FILE = ".CAS_datastore.config"
+CAS_immutability_enabled = True
+
+logScriptPathName = ".__ARCHIVED_SETS-LOGS-&-SCRIPTS"
+###########################################################################################################################################
 
 
+###########################################################################################################################################
 def emit(message, stream=None, quiet=None):
     """Print status/warning output unless quiet mode is enabled."""
     is_quiet = QUIET if quiet is None else bool(quiet)
@@ -162,11 +173,13 @@ def get_TS_epoch():
 ###########################################################################################################################################
 
 ###########################################################################################################################################
+
+# TS_ScriptStart = datetime.datetime.now()
+TS_ScriptStart = datetime.datetime.now(tz=get_localzone())
 TS_ScriptStart_Epoch = get_TS_epoch()
 TS_ScriptStart_DS_ISO = DS_get_FMT_ISO()
 TS_ScriptStart_ISO = TS_get_FMT_ISO()
 TS_ScriptStart_Full = f"{TS_ScriptStart_Epoch}_{TS_ScriptStart_ISO}"
-logScriptPathName = "__archived_sets"
 ###########################################################################################################################################
 
 
@@ -358,42 +371,19 @@ def metadata_extract_xattrs(filepath, encoding="text"):
     """
     try:
         res = subprocess.run(
-            ["getfattr", "-d", "-e", encoding, str(filepath)],
+            ["getfattr", "--dump", "-e", str(encoding), str(filepath)],
             capture_output=True,
             text=True,
             check=False,
         )
+        print(res.args)
+        print(shlex.join(res.args))
+
         if res.returncode == 0:
             return res.stdout
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return ""
+        # if res.returncode != 0:
+        #     return res.stderr, res.stdout
 
-
-###########################################################################################################################################
-
-
-###########################################################################################################################################
-@trace
-def metadata_extract_acls(filepath):
-    """
-    Extracts and returns the raw POSIX ACL dump of a file using 'getfacl'.
-
-    Args:
-        filepath (str or Path): The path to the file.
-
-    Returns:
-        str: Raw stdout dump from getfacl, or empty string if unavailable.
-    """
-    try:
-        res = subprocess.run(
-            ["getfacl", str(filepath)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode == 0:
-            return res.stdout
     except (OSError, subprocess.SubprocessError):
         pass
     return ""
@@ -441,6 +431,35 @@ def metadata_restore_xattrs(filepath, xattrs_dump):
         return res.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+###########################################################################################################################################
+
+
+###########################################################################################################################################
+@trace
+def metadata_extract_acls(filepath):
+    """
+    Extracts and returns the raw POSIX ACL dump of a file using 'getfacl'.
+
+    Args:
+        filepath (str or Path): The path to the file.
+
+    Returns:
+        str: Raw stdout dump from getfacl, or empty string if unavailable.
+    """
+    try:
+        res = subprocess.run(
+            ["getfacl", str(filepath)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            return res.stdout
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
 
 
 ###########################################################################################################################################
@@ -522,36 +541,36 @@ def metadata_extract(filepath):
 ###########################################################################################################################################
 @trace
 def set_immutability(filepath, enable=True, quiet=None):
+    if CAS_immutability_enabled:
+        flag = "+i" if enable else "-i"
+        if not sys.platform.startswith("linux"):
+            return False
 
-    flag = "+i" if enable else "-i"
-    if not sys.platform.startswith("linux"):
-        return False
+        last_err = ""
+        for cmd in (
+            ["chattr", flag, str(filepath)],
+            ["sudo", "-n", "chattr", flag, str(filepath)],
+        ):
+            try:
+                res = subprocess.run(
+                    cmd,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0:
+                    emit(f"[IMMUTABLE] : {' '.join(cmd)} \n", quiet=quiet)
+                    return True
+                last_err = (res.stderr or res.stdout or "").strip()
+            except FileNotFoundError:
+                last_err = f"{cmd[0]}: command not found"
+                continue
 
-    last_err = ""
-    for cmd in (
-        ["chattr", flag, str(filepath)],
-        ["sudo", "-n", "chattr", flag, str(filepath)],
-    ):
-        try:
-            res = subprocess.run(
-                cmd,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode == 0:
-                emit(f"[IMMUTABLE] {' '.join(cmd)}", quiet=quiet)
-                return True
-            last_err = (res.stderr or res.stdout or "").strip()
-        except FileNotFoundError:
-            last_err = f"{cmd[0]}: command not found"
-            continue
-
-    emit(
-        f"[WARN] Could not apply immutability (chattr {flag}) to {filepath}: {last_err or 'permission denied or unsupported filesystem'} (note: chattr requires root/sudo privileges)",
-        stream=sys.stderr,
-        quiet=quiet,
-    )
+        emit(
+            f"\n[WARN] Could not apply immutability (chattr {flag}) to {filepath}: {last_err or 'permission denied or unsupported filesystem'} (note: chattr requires root/sudo privileges)",
+            stream=sys.stderr,
+            quiet=quiet,
+        )
     return False
 
 
@@ -567,7 +586,7 @@ def perform_link(src, dst, mode, quiet=None):
                 capture_output=True,
                 text=True,
             )
-            emit(f"[LINK:reflink] {src} -> {dst}", quiet=quiet)
+            emit(f"\n[LINK:reflink] {src} -> {dst}", quiet=quiet)
             return True
         except subprocess.CalledProcessError as exc:
             err = (exc.stderr or exc.stdout or "").strip()
@@ -635,7 +654,10 @@ def perform_link(src, dst, mode, quiet=None):
                 capture_output=True,
                 text=True,
             )
-            emit(f"[LINK:After move, leave behind a symlink trace. Symlink: {dst} -> {src}", quiet=quiet)
+            emit(
+                f"[LINK:After move, leave behind a symlink trace. Symlink: {dst} -> {src}",
+                quiet=quiet,
+            )
             #
             # FIXD Added, when using the move link mode, leave behind a symlink trace.
 
@@ -751,7 +773,7 @@ def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
     sidecar_path = f"{blob_path}{cfg['suffix']}"
     inst_id = hashlib.new(
         cfg["algo"],
-        f"{meta['path']}_{meta['timedate_modified']}_{meta['size']}".encode("utf-8"),
+        f"{meta['path']}_{meta['timedate_earliest']}_{meta['size']}".encode("utf-8"),
     ).hexdigest()
 
     if False:
@@ -836,26 +858,40 @@ def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
             if new_origin_key < existing_origin_key:
                 replaced_origin = True
                 origin_cmds = []
+                # ~ [LINK MODE: SYMLINK]
                 if args.link_mode != "symlink":
                     origin_cmds.append(chattr_shell_cmd("-i"))
+
+                # ~ [LINK MODE: REFLINK ]
                 if args.link_mode == "reflink":
                     if quiet:
                         origin_cmds.append(f"cp -a --reflink=always {quoted_src} {quoted_blob} 2>/dev/null || cp -a {quoted_src} {quoted_blob}")
                     else:
                         origin_cmds.append(f"cp -a --reflink=always {quoted_src} {quoted_blob} || cp -a {quoted_src} {quoted_blob}")
+
+                # ~ [LINK MODE: COPY ]
                 elif args.link_mode == "copy":
                     origin_cmds.append(f"cp -a {quoted_src} {quoted_blob}")
+
+                # ~ [LINK MODE: MOVE ]
                 elif args.link_mode == "move":
                     origin_cmds.append(f"mv -f {quoted_src} {quoted_blob}")
-                    # FIXD
+                    # FIXD ADD SYMLINK TO MOVED FILE LOCATION TO BLOB IN CAS
                     origin_cmds.append(f"ln -s {quoted_abs_blob} {quoted_abs_src}")
+
+                # ~ [LINK MODE: HARDLINK ]
                 elif args.link_mode == "hardlink":
                     origin_cmds.append(f"ln -f {quoted_src} {quoted_blob}")
+
+                # ~ [LINK MODE: SYMLINK ]
                 elif args.link_mode == "symlink":
                     origin_cmds.append(f"ln -sf {quoted_abs_src} {quoted_blob}")
+
+                # ~ [LINK POST ACTIONS: SET IMMUTABLE ALL EXCEPT DURING LINKMODE SYMLINK  ]
                 if args.link_mode != "symlink":
                     origin_cmds.append(chattr_shell_cmd("+i"))
 
+                # ~ [LINK POST ACTIONS:
                 origin_msg = (
                     f"Updated origin for\n{file_hash} with\n {src}\n"
                     f"  -[existing key (earliest, birth, mtime, ctime): {existing_origin_key}]\n"
