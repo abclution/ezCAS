@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # v ezCAS.v.GEM.0.1.002.py
-# ruff:  noqa: F401 UP012
+# ruff:  noqa: F401 UP012 EXE005
 import argparse
 import base64
 import datetime
@@ -25,18 +25,21 @@ from icecream import ic
 from tzlocal import get_localzone
 
 ###########################################################################################################################################
-# TODO
-# DONE REMOVE AGAIN ANY ENCODE/DECODE OF METADATA DUMPS
-# ADJUST ALGORITHM FOR INSTANCES TO INCLUDE MORE METADATA, edit to meta-path meta timedate_earliest-and--size
+# ~ TODO
+# * DONE - REMOVE AGAIN ANY ENCODE/DECODE OF METADATA DUMPS
+# * DONE -ADJUST ALGORITHM FOR INSTANCES TO INCLUDE MORE METADATA,
+# *   - edited to use meta-path meta timedate_earliest-and--size
+#! Rename ingest into more appropriate terminology, example (entry, catalog,filed, entered, stored, archived
+#! Adjust logging and output for readability)
 ###########################################################################################################################################
 
 ###########################################################################################################################################
 
 # DEBUG = True
-DEBUG = True
+DEBUG = False
 
-QUIET = False
-# QUIET = True
+# QUIET = False
+QUIET = True
 
 CONFIG_FILE = ".CAS_datastore.config"
 CAS_immutability_enabled = True
