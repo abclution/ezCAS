@@ -42,6 +42,7 @@ DEBUG = False
 QUIET = True
 
 CONFIG_FILE = ".CAS_datastore.config"
+CAS_IGNORE_FILE = ".CASignore"
 CAS_immutability_enabled = True
 
 logScriptPathName = ".__ARCHIVED_SETS-LOGS-&-SCRIPTS"
@@ -1259,12 +1260,25 @@ def main():
 
     targets = set()
     for f in args.files:
-        if os.path.isdir(f) and args.recursive:
-            for root, _, filenames in os.walk(f):
+        abs_f = os.path.abspath(f)
+        if os.path.isdir(abs_f) and args.recursive:
+            for root, dirs, filenames in os.walk(abs_f):
+                if CAS_IGNORE_FILE in filenames or os.path.exists(os.path.join(root, CAS_IGNORE_FILE)):
+                    marker = os.path.join(root, CAS_IGNORE_FILE)
+                    msg = f"Skipped directory recursively due to {CAS_IGNORE_FILE}: {root} ({marker})"
+                    emit(f"[SKIP:ignore] {msg}")
+                    log_and_script("skipped", [], msg, args.repo)
+                    dirs[:] = []
+                    continue
                 for fn in filenames:
                     targets.add(os.path.abspath(os.path.join(root, fn)))
-        elif os.path.isfile(f):
-            targets.add(os.path.abspath(f))
+        elif os.path.isfile(abs_f):
+            if os.path.basename(abs_f) == CAS_IGNORE_FILE:
+                msg = f"Skipped {CAS_IGNORE_FILE} marker file: {abs_f}"
+                emit(f"[SKIP:ignore] {msg}")
+                log_and_script("skipped", [], msg, args.repo)
+                continue
+            targets.add(abs_f)
 
     # Group and sort target files:
     # 1. Group targets having identical filesize

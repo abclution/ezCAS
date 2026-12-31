@@ -69,7 +69,7 @@ def execute_generated_scripts(repo: Path):
     2) duplicates-with-earlier-origin
     3) dedup
     """
-    archived = repo / "__archived_sets"
+    archived = repo / ezcas.logScriptPathName
     assert archived.is_dir(), "Expected __archived_sets directory to be created"
     epoch_dirs = sorted(p for p in archived.iterdir() if p.is_dir())
     assert epoch_dirs, "Expected at least one epoch directory under __archived_sets"
@@ -225,7 +225,7 @@ def test_zero_byte_files_skipped_and_logged(tmp_path: Path):
     assert not expected_blob_path(repo, sha_of(b"")).exists()
     assert expected_blob_path(repo, sha_of(b"not empty")).is_file()
 
-    skipped_logs = list((repo / "__archived_sets").rglob("*skipped*.log"))
+    skipped_logs = list((repo / ezcas.logScriptPathName).rglob("*skipped*.log"))
     assert skipped_logs, "Expected skipped log for zero-byte files"
     log_text = skipped_logs[0].read_text(encoding="utf-8")
     assert "empty1.bin" in log_text and "empty2.bin" in log_text
@@ -334,8 +334,8 @@ def test_multirun_earlier_origin_replacement(tmp_path: Path, link_mode: str, ded
     assert r2.returncode == 0, r2.stderr
 
     # Verify earlier-origin log was written
-    origin_logs = list((repo / "__archived_sets").rglob("*duplicates-with-earlier-origin*.log"))
-    origin_scripts = list((repo / "__archived_sets").rglob("*duplicates-with-earlier-origin*.sh"))
+    origin_logs = list((repo / ezcas.logScriptPathName).rglob("*duplicates-with-earlier-origin*.log"))
+    origin_scripts = list((repo / ezcas.logScriptPathName).rglob("*duplicates-with-earlier-origin*.sh"))
     print(f"[RESULT] blob={blob}")
     print(f"[RESULT] origin_logs={origin_logs}")
     print(f"[RESULT] origin_scripts={origin_scripts}")
@@ -374,7 +374,7 @@ def test_unified_earlier_origin_log_and_script_for_multiple_blobs(tmp_path: Path
 
     origin_dirs = [
         p
-        for p in (repo / "__archived_sets").rglob("duplicates-with-earlier-origin")
+        for p in (repo / ezcas.logScriptPathName).rglob("duplicates-with-earlier-origin")
         if p.is_dir()
     ]
     assert len(origin_dirs) == 1
@@ -414,8 +414,8 @@ def test_scripted_earlier_origin_pruned_from_dedup_order_independent(tmp_path: P
     print(f"[RUN 2 STDOUT]\n{r2.stdout.strip()}")
     assert r2.returncode == 0, r2.stderr
 
-    origin_scripts = sorted((repo / "__archived_sets").rglob("*duplicates-with-earlier-origin*.sh"))
-    dedup_scripts = sorted((repo / "__archived_sets").rglob("*__dedup.sh"))
+    origin_scripts = sorted((repo / ezcas.logScriptPathName).rglob("*duplicates-with-earlier-origin*.sh"))
+    dedup_scripts = sorted((repo / ezcas.logScriptPathName).rglob("*__dedup.sh"))
     print(f"[SCRIPTS] origin_scripts={origin_scripts}")
     print(f"[SCRIPTS] dedup_scripts={dedup_scripts}")
     assert len(origin_scripts) == 1
@@ -523,7 +523,7 @@ def test_same_mtime_tiebreak_by_earlier_ctime_triggers_earlier_origin(tmp_path: 
     assert r2.returncode == 0, r2.stderr
     assert "[ORIGIN]" in r2.stdout
 
-    origin_logs = list((repo / "__archived_sets").rglob("*duplicates-with-earlier-origin*.log"))
+    origin_logs = list((repo / ezcas.logScriptPathName).rglob("*duplicates-with-earlier-origin*.log"))
     assert len(origin_logs) == 1
 
 
@@ -663,7 +663,7 @@ def test_migrate_shards_moves_blobs_and_skips_archived_sets(tmp_path: Path):
     old_blob = expected_blob_path(repo, file_hash, depth=1)
     assert old_blob.is_file()
 
-    archived_before = sorted(p.relative_to(repo) for p in (repo / "__archived_sets").rglob("*") if p.is_file())
+    archived_before = sorted(p.relative_to(repo) for p in (repo / ezcas.logScriptPathName).rglob("*") if p.is_file())
     assert archived_before
 
     # Migrate from depth 1 -> depth 3
@@ -676,8 +676,68 @@ def test_migrate_shards_moves_blobs_and_skips_archived_sets(tmp_path: Path):
     assert not old_blob.exists()
 
     # __archived_sets files must be completely untouched
-    archived_after = sorted(p.relative_to(repo) for p in (repo / "__archived_sets").rglob("*") if p.is_file())
+    archived_after = sorted(p.relative_to(repo) for p in (repo / ezcas.logScriptPathName).rglob("*") if p.is_file())
     assert archived_after == archived_before
 
     cfg = json.loads((repo / ".CAS_datastore.config").read_text(encoding="utf-8"))
     assert cfg["shard_depth"] == 3
+
+
+# ==============================================================================
+# 6. .CASignore (.nomedia-style recursive folder exclusion)
+# ==============================================================================
+def test_casignore_in_root_skips_entire_tree(tmp_path: Path):
+    repo = tmp_path / "repo"
+    src = tmp_path / "ignored_root"
+    make_file(src / ".CASignore", b"")
+    make_file(src / "top.txt", b"should not be ingested")
+    make_file(src / "sub" / "deep" / "nested.txt", b"also should not be ingested")
+
+    res = run_cli(repo, src, "-r", "--force", "--link-mode", "copy")
+    assert res.returncode == 0, res.stderr
+    assert not expected_blob_path(repo, sha_of(b"should not be ingested")).exists()
+    assert not expected_blob_path(repo, sha_of(b"also should not be ingested")).exists()
+
+
+def test_casignore_in_subdir_skips_only_that_subtree(tmp_path: Path):
+    repo = tmp_path / "repo"
+    src = tmp_path / "mixed_tree"
+    make_file(src / "public" / "keep.txt", b"keep-me-payload")
+    make_file(src / "private" / ".CASignore", b"")
+    make_file(src / "private" / "secret.txt", b"skip-me-payload")
+    make_file(src / "private" / "nested" / "deep_secret.txt", b"skip-deep-payload")
+
+    res = run_cli(repo, src, "-r", "--force", "--link-mode", "copy")
+    assert res.returncode == 0, res.stderr
+
+    assert expected_blob_path(repo, sha_of(b"keep-me-payload")).is_file()
+    assert not expected_blob_path(repo, sha_of(b"skip-me-payload")).exists()
+    assert not expected_blob_path(repo, sha_of(b"skip-deep-payload")).exists()
+
+
+def test_casignore_parent_does_not_block_directly_specified_subfolder(tmp_path: Path):
+    """
+    If Incoming/.CASignore exists:
+      - Passing Incoming with -r skips both Incoming/FILE-IN-CAS and Incoming/FILE-IN-CAS-LATER.
+      - Passing Incoming/FILE-IN-CAS directly evaluates it regardless of parent Incoming/.CASignore.
+    """
+    repo1 = tmp_path / "repo_from_parent"
+    repo2 = tmp_path / "repo_from_direct_subdir"
+    incoming = tmp_path / "Incoming"
+    make_file(incoming / ".CASignore", b"")
+    sub_a = incoming / "FILE-IN-CAS"
+    sub_b = incoming / "FILE-IN-CAS-LATER"
+    make_file(sub_a / "a.txt", b"payload-file-in-cas")
+    make_file(sub_b / "b.txt", b"payload-file-in-cas-later")
+
+    # Passing parent Incoming with -r skips both subfolders
+    r1 = run_cli(repo1, incoming, "-r", "--force", "--link-mode", "copy")
+    assert r1.returncode == 0, r1.stderr
+    assert not expected_blob_path(repo1, sha_of(b"payload-file-in-cas")).exists()
+    assert not expected_blob_path(repo1, sha_of(b"payload-file-in-cas-later")).exists()
+
+    # Passing Incoming/FILE-IN-CAS directly evaluates it despite Incoming/.CASignore
+    r2 = run_cli(repo2, sub_a, "-r", "--force", "--link-mode", "copy")
+    assert r2.returncode == 0, r2.stderr
+    assert expected_blob_path(repo2, sha_of(b"payload-file-in-cas")).is_file()
+    assert not expected_blob_path(repo2, sha_of(b"payload-file-in-cas-later")).exists()
