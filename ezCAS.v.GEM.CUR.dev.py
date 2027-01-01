@@ -38,8 +38,8 @@ from tzlocal import get_localzone
 # DEBUG = True
 DEBUG = False
 
-# QUIET = False
-QUIET = True
+QUIET = False
+# QUIET = True
 
 CONFIG_FILE = ".CAS_datastore.config"
 CAS_IGNORE_FILE = ".CASignore"
