@@ -157,7 +157,8 @@ def test_link_and_dedup_matrix(tmp_path: Path, link_mode: str, dedup_mode: str, 
         assert file_a.is_file()
         assert blob.read_bytes() == payload
     elif link_mode == "move":
-        assert not os.path.lexists(file_a), "Source A should be moved away in move mode"
+        assert file_a.is_symlink(), "Source A should become a symlink trace to blob in move mode"
+        assert Path(os.readlink(file_a)) == blob.resolve()
         assert blob.is_file() and not blob.is_symlink()
         assert blob.stat().st_ino == orig_a_ino
         assert blob.read_bytes() == payload
@@ -351,7 +352,8 @@ def test_multirun_earlier_origin_replacement(tmp_path: Path, link_mode: str, ded
         assert Path(os.readlink(blob)) == file_c.resolve()
         assert file_c.is_file() and not file_c.is_symlink()
     elif link_mode == "move":
-        assert not os.path.lexists(file_c)
+        assert file_c.is_symlink()
+        assert Path(os.readlink(file_c)) == blob.resolve()
     else:  # copy or hardlink
         assert file_c.is_file() and not file_c.is_symlink()
 
@@ -435,10 +437,11 @@ def test_scripted_earlier_origin_pruned_from_dedup_order_independent(tmp_path: P
         res = subprocess.run(["bash", str(script)], capture_output=True, text=True, check=False)
         assert res.returncode == 0, f"{script} failed:\nSTDOUT:{res.stdout}\nSTDERR:{res.stderr}"
 
-    # Verify final state: blob updated from file_c (moved), file_d deleted
+    # Verify final state: blob updated from file_c (moved + symlink trace left behind), file_d deleted
     assert blob.is_file()
     assert abs(blob.stat().st_mtime - 1500000000.0) < 1e-3
-    assert not os.path.lexists(file_c)
+    assert file_c.is_symlink()
+    assert Path(os.readlink(file_c)) == blob.resolve()
     assert not os.path.lexists(file_d)
 
 
@@ -741,3 +744,161 @@ def test_casignore_parent_does_not_block_directly_specified_subfolder(tmp_path: 
     assert r2.returncode == 0, r2.stderr
     assert expected_blob_path(repo2, sha_of(b"payload-file-in-cas")).is_file()
     assert not expected_blob_path(repo2, sha_of(b"payload-file-in-cas-later")).exists()
+
+
+# ==============================================================================
+# 7. RESILIENCE: BINARY XATTRS, BLOB-MISSING GUARDS, ERROR ISOLATION & --resume
+# ==============================================================================
+def test_binary_non_utf8_xattr_with_spaces_does_not_crash():
+    """
+    Reproduces the UnicodeDecodeError crash on binary/non-UTF-8 xattr bytes
+    (e.g. 0xd1) and also verifies filenames with spaces work with getfattr.
+    """
+    zfs_tmp = Path(tempfile.mkdtemp(prefix=".pytest_ezcas_binxattr_", dir=WORKSPACE_ROOT))
+    try:
+        repo = zfs_tmp / "repo"
+        payload = b"binary xattr test payload"
+        src = make_file(zfs_tmp / "file with spaces.xmp", payload)
+        try:
+            os.setxattr(src, "user.binary_blob", b"\xd1\xfe\xff\x80invalid_utf8\x99")
+        except OSError:
+            pytest.skip("Filesystem does not support user.* xattrs")
+
+        res = run_cli(repo, src, "--force", "--link-mode", "copy", "--format", "json")
+        assert res.returncode == 0, f"Should not crash on binary xattr:\n{res.stderr}"
+
+        blob = expected_blob_path(repo, sha_of(payload))
+        sidecar = Path(f"{blob}.known-as")
+        assert blob.is_file() and sidecar.is_file()
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        inst = next(iter(data["instances"].values()))
+        assert "user.binary_blob" in inst["xattrs_hex"]
+        assert "user.binary_blob" in inst["xattrs_base64"]
+        assert "user.binary_blob" in inst["xattrs_text"]
+    finally:
+        shutil.rmtree(zfs_tmp, ignore_errors=True)
+
+
+@pytest.mark.parametrize("dedup_mode", ["delete", "hardlink", "softlink"])
+@pytest.mark.parametrize("force", [True, False], ids=["force", "scripted"])
+def test_dedup_missing_blob_refuses_to_clobber_source(tmp_path: Path, dedup_mode: str, force: bool):
+    """
+    If the CAS blob does not exist (e.g. ingest failed or hasn't run yet),
+    dedup must NOT delete src or overwrite src with a broken symlink.
+    """
+    repo = tmp_path / "repo"
+    payload = f"guard-missing-blob-{dedup_mode}-{force}".encode()
+    src_a = make_file(tmp_path / "a.bin", payload, mtime=1600000000.0)
+    src_b = make_file(tmp_path / "b.bin", payload, mtime=1700000000.0)
+
+    if force:
+        # Call handle_dedup directly with a non-existent blob path
+        missing_blob = repo / "00" / "00" / "nonexistent_blob_hash"
+        args = type("Args", (), {"dedup_mode": dedup_mode, "force": True, "quiet": False})()
+        ezcas.handle_dedup(str(src_b), str(missing_blob), args, str(repo))
+        assert src_b.is_file() and not src_b.is_symlink()
+        assert src_b.read_bytes() == payload
+    else:
+        # Run in scripted mode, then run ONLY dedup.sh (WITHOUT running ingest.sh!)
+        res = run_cli(repo, src_a, src_b, "--link-mode", "move", "--dedup-mode", dedup_mode)
+        assert res.returncode == 0, res.stderr
+        dedup_scripts = list((repo / ezcas.logScriptPathName).rglob("*__dedup.sh"))
+        assert len(dedup_scripts) == 1
+        sh_res = subprocess.run(["bash", str(dedup_scripts[0])], capture_output=True, text=True)
+        assert sh_res.returncode == 0
+        assert "refusing to" in sh_res.stderr
+        # src_b must still be completely intact!
+        assert src_b.is_file() and not src_b.is_symlink()
+        assert src_b.read_bytes() == payload
+
+
+def test_per_file_error_isolation_logs_and_continues(tmp_path: Path, monkeypatch):
+    """If one file raises an unexpected exception, it is logged to 'errors' and the next file still succeeds."""
+    repo = tmp_path / "repo"
+    f_bad = make_file(tmp_path / "bad.bin", b"bad-file-123")
+    f_good = make_file(tmp_path / "good.bin", b"good-file-456")
+
+    real_ingest = ezcas.ingest_file
+
+    def flaky_ingest(src, *args, **kwargs):
+        if Path(src).name == "bad.bin":
+            raise RuntimeError("simulated I/O failure")
+        return real_ingest(src, *args, **kwargs)
+
+    monkeypatch.setattr(ezcas, "ingest_file", flaky_ingest)
+    cfg = {"algo": "sha512", "shard_depth": 2, "format": "json", "suffix": ".known-as"}
+    args = type("Args", (), {"link_mode": "copy", "dedup_mode": "ignore", "force": True, "quiet": True})()
+
+    ezcas.ingest_file_group([str(f_bad), str(f_good)], str(repo), cfg, args, registered_blobs=set())
+
+    # good.bin must still be ingested despite bad.bin failing
+    assert expected_blob_path(repo, sha_of(b"good-file-456")).is_file()
+    err_logs = list((repo / ezcas.logScriptPathName).rglob("*__errors.log"))
+    assert err_logs, "Expected error log to be created"
+    assert "simulated I/O failure" in err_logs[0].read_text(encoding="utf-8")
+
+
+def test_resume_from_checkpoint_manifest_and_completed(tmp_path: Path):
+    """--resume latest skips files already in completed.jsonl and processes remaining files in the same epoch."""
+    repo = tmp_path / "repo"
+    f1 = make_file(tmp_path / "f1.bin", b"resume-one")
+    f2 = make_file(tmp_path / "f2.bin", b"resume-two")
+    f3 = make_file(tmp_path / "f3.bin", b"resume-three")
+
+    # Simulate an interrupted epoch where f1 finished, f2 errored, f3 never ran
+    epoch = "1700000123"
+    epoch_dir = repo / ezcas.logScriptPathName / epoch
+    epoch_dir.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "epoch": epoch,
+        "iso": "2026-12-30_T12.00.00",
+        "link_mode": "copy",
+        "dedup_mode": "ignore",
+        "force": True,
+        "targets": [str(f1), str(f2), str(f3)],
+    }
+    (epoch_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (epoch_dir / "completed.jsonl").write_text(
+        json.dumps({"path": str(f1), "status": "ok", "hash": sha_of(b"resume-one")}) + "\n"
+        + json.dumps({"path": str(f2), "status": "error", "error": "transient"}) + "\n",
+        encoding="utf-8",
+    )
+
+    res = run_cli(repo, "--resume", "latest")
+    assert res.returncode == 0, res.stderr
+
+    # f1 was skipped (already completed); f2 (previously errored) and f3 were processed!
+    assert not expected_blob_path(repo, sha_of(b"resume-one")).exists()
+    assert expected_blob_path(repo, sha_of(b"resume-two")).is_file()
+    assert expected_blob_path(repo, sha_of(b"resume-three")).is_file()
+    # Same epoch reused (no new epoch directory created)
+    epoch_dirs = [p.name for p in (repo / ezcas.logScriptPathName).iterdir() if p.is_dir()]
+    assert epoch_dirs == [epoch]
+
+
+def test_resume_legacy_fallback_without_manifest(tmp_path: Path):
+    """--resume <epoch> can recover from pre-checkpoint runs using sorted-target-files & ingest logs."""
+    repo = tmp_path / "repo"
+    f1 = make_file(tmp_path / "legacy1.bin", b"legacy-one")
+    f2 = make_file(tmp_path / "legacy2.bin", b"legacy-two")
+
+    epoch = "1700000456"
+    epoch_dir = repo / ezcas.logScriptPathName / epoch
+    (epoch_dir / "sorted-target-files").mkdir(parents=True, exist_ok=True)
+    (epoch_dir / "ingest").mkdir(parents=True, exist_ok=True)
+
+    (epoch_dir / "sorted-target-files" / "2026-12-30_T12.00.00__sorted-target-files.log").write_text(
+        f"[2026-12-30_T12.00.00]\n\n{[str(f1), str(f2)]}\n",
+        encoding="utf-8",
+    )
+    (epoch_dir / "ingest" / "2026-12-30_T12.00.00__ingest.log").write_text(
+        f"[2026-12-30_T12.00.00]\n\nIngested new blob: {sha_of(b'legacy-one')} from {f1} [FORCED]\n",
+        encoding="utf-8",
+    )
+
+    res = run_cli(repo, "--resume", epoch, "--force", "--link-mode", "copy")
+    assert res.returncode == 0, res.stderr
+
+    # f1 already in ingest log -> skipped; f2 processed!
+    assert not expected_blob_path(repo, sha_of(b"legacy-one")).exists()
+    assert expected_blob_path(repo, sha_of(b"legacy-two")).is_file()

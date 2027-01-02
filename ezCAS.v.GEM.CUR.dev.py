@@ -2,6 +2,7 @@
 # v ezCAS.v.GEM.0.1.002.py
 # ruff:  noqa: F401 UP012 EXE005
 import argparse
+import ast
 import base64
 import datetime
 import errno
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import xml.etree.ElementTree as XmlTree
 from datetime import date
 from pathlib import Path
@@ -36,7 +38,7 @@ from tzlocal import get_localzone
 ###########################################################################################################################################
 
 # DEBUG = True
-DEBUG = False
+DEBUG = True
 
 QUIET = False
 # QUIET = True
@@ -364,7 +366,10 @@ def build_origin_time_key(meta_or_ts):
 def metadata_extract_xattrs(filepath, encoding="text"):
     """
     Extracts and returns the raw extended attributes dump of a file using
-    the system 'getfattr' utility with -d (--dump) and -e (--encoding).
+    the system 'getfattr' utility with --dump and -e (--encoding).
+
+    Uses UTF-8 decoding with errors='replace' so binary/non-UTF-8 attribute
+    values never abort a run with UnicodeDecodeError.
 
     Args:
         filepath (str or Path): The path to the file.
@@ -375,21 +380,19 @@ def metadata_extract_xattrs(filepath, encoding="text"):
     """
     try:
         res = subprocess.run(
-            ["getfattr", "--dump", "-e", str(encoding), shlex.quote(str(filepath))],
+            ["getfattr", "--dump", "-e", str(encoding), str(filepath)],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
-        print(res.args)
-        print(shlex.join(res.args))
-
         if res.returncode == 0:
             return res.stdout
-        # if res.returncode != 0:
-        #     return res.stderr, res.stdout
-
-    except (OSError, subprocess.SubprocessError):
-        pass
+    except Exception as exc:
+        emit(
+            f"[WARN] Failed extracting xattrs ({encoding}) for {filepath}: {exc}",
+            stream=sys.stderr,
+        )
     return ""
 
 
@@ -456,13 +459,17 @@ def metadata_extract_acls(filepath):
         res = subprocess.run(
             ["getfacl", str(filepath)],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if res.returncode == 0:
             return res.stdout
-    except (OSError, subprocess.SubprocessError):
-        pass
+    except Exception as exc:
+        emit(
+            f"[WARN] Failed extracting ACLs for {filepath}: {exc}",
+            stream=sys.stderr,
+        )
     return ""
 
 
@@ -643,29 +650,16 @@ def perform_link(src, dst, mode, quiet=None):
             shutil.copy2(src, dst)
             return True
     elif mode == "move":
+        abs_dst = os.path.abspath(dst)
         try:
             subprocess.run(
                 ["mv", "-f", str(src), str(dst)],
                 check=True,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             emit(f"[LINK:move] {src} -> {dst}", quiet=quiet)
-
-            subprocess.run(
-                ["ln", "-s", str(dst), str(src)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            emit(
-                f"[LINK:After move, leave behind a symlink trace. Symlink: {dst} -> {src}",
-                quiet=quiet,
-            )
-            #
-            # FIXD Added, when using the move link mode, leave behind a symlink trace.
-
-            return True
         except (subprocess.CalledProcessError, FileNotFoundError) as exc:
             emit(
                 f"[WARN] mv -f failed ({exc}); using shutil.move for {src} -> {dst}",
@@ -673,7 +667,21 @@ def perform_link(src, dst, mode, quiet=None):
                 quiet=quiet,
             )
             shutil.move(src, dst)
-            return True
+
+        # Leave behind a symlink trace ONLY if the move succeeded (dst exists and src is gone)
+        if os.path.exists(dst) and not os.path.lexists(src):
+            os.symlink(abs_dst, src)
+            emit(
+                f"[LINK:move-trace] Symlink created: {src} -> {abs_dst}",
+                quiet=quiet,
+            )
+        else:
+            emit(
+                f"[WARN] Skipping post-move symlink trace for {src}: dst_exists={os.path.exists(dst)}, src_exists={os.path.lexists(src)}",
+                stream=sys.stderr,
+                quiet=quiet,
+            )
+        return True
     elif mode == "hardlink":
         if os.path.lexists(dst):
             if os.path.exists(dst) and os.path.samefile(src, dst):
@@ -820,9 +828,8 @@ def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
             elif args.link_mode == "copy":
                 cmds.append(f"cp -a {quoted_src} {quoted_blob}")
             elif args.link_mode == "move":
-                cmds.append(f"mv -f {quoted_src} {quoted_blob}")
-                # FIXD Added, when using the move link mode, leave behind a symlink trace.
-                cmds.append(f"ln -s {quoted_abs_blob} {quoted_abs_src}")
+                # Move first, then leave behind a symlink trace ONLY if the move succeeded and the blob exists
+                cmds.append(f"mv -f {quoted_src} {quoted_blob} && [ -e {quoted_blob} ] && ln -s {quoted_abs_blob} {quoted_abs_src}")
             elif args.link_mode == "hardlink":
                 cmds.append(f"ln {quoted_src} {quoted_blob}")
             elif args.link_mode == "symlink":
@@ -879,9 +886,7 @@ def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
 
                 # ~ [LINK MODE: MOVE ]
                 elif args.link_mode == "move":
-                    origin_cmds.append(f"mv -f {quoted_src} {quoted_blob}")
-                    # FIXD ADD SYMLINK TO MOVED FILE LOCATION TO BLOB IN CAS
-                    origin_cmds.append(f"ln -s {quoted_abs_blob} {quoted_abs_src}")
+                    origin_cmds.append(f"mv -f {quoted_src} {quoted_blob} && [ -e {quoted_blob} ] && ln -s {quoted_abs_blob} {quoted_abs_src}")
 
                 # ~ [LINK MODE: HARDLINK ]
                 elif args.link_mode == "hardlink":
@@ -929,6 +934,7 @@ def ingest_file(src, repo_root, cfg, args, registered_blobs=None):
                 )
             else:
                 handle_dedup(src, blob_path, args, repo_root)
+        return file_hash
 
 
 ###########################################################################################################################################
@@ -962,22 +968,32 @@ def handle_dedup(src, blob_path, args, repo_root):
         emit(f"[DEDUP:ignore] {msg}")
         log_and_script("dedup", [], msg, repo_root)
     elif mode == "delete":
-        cmds.append(f"rm -vf {quoted_src}")
+        cmds.append(f"if [ -e {quoted_blob} ]; then rm -vf {quoted_src}; else echo {shlex.quote(f'[ERROR] CAS blob missing ({abs_blob}), refusing to delete {src}')} >&2; fi")
         msg = f"Duplicate found for {src}. Action: Delete" + (" [FORCED]" if force else " [SCRIPTED]")
         emit(f"[DEDUP:delete] {msg}")
         log_and_script("dedup", cmds, msg, repo_root)
         if force:
+            if not os.path.exists(blob_path):
+                err_msg = f"CAS blob missing ({abs_blob}), refusing to delete {src}"
+                emit(f"[ERROR] {err_msg}", stream=sys.stderr)
+                log_and_script("errors", [], err_msg, repo_root)
+                return
             try:
                 if os.path.lexists(src):
                     os.remove(src)
             except OSError as exc:
                 emit(f"[WARN] Failed to delete {src}: {exc}", stream=sys.stderr)
     elif mode == "hardlink":
-        cmds.append(f"ln -vf {quoted_blob} {quoted_src}")
+        cmds.append(f"if [ -e {quoted_blob} ]; then ln -vf {quoted_blob} {quoted_src}; else echo {shlex.quote(f'[ERROR] CAS blob missing ({abs_blob}), refusing to hardlink {src}')} >&2; fi")
         msg = f"Duplicate found for {src}. Action: Hardlink" + (" [FORCED]" if force else " [SCRIPTED]")
         emit(f"[DEDUP:hardlink] {msg}")
         log_and_script("dedup", cmds, msg, repo_root)
         if force:
+            if not os.path.exists(blob_path):
+                err_msg = f"CAS blob missing ({abs_blob}), refusing to hardlink {src}"
+                emit(f"[ERROR] {err_msg}", stream=sys.stderr)
+                log_and_script("errors", [], err_msg, repo_root)
+                return
             try:
                 if os.path.lexists(src):
                     os.remove(src)
@@ -988,11 +1004,16 @@ def handle_dedup(src, blob_path, args, repo_root):
                     stream=sys.stderr,
                 )
     elif mode == "softlink":
-        cmds.append(f"ln -sf {quoted_blob} {quoted_src}")
+        cmds.append(f"if [ -e {quoted_blob} ]; then ln -sfn {quoted_blob} {quoted_src}; else echo {shlex.quote(f'[ERROR] CAS blob missing ({abs_blob}), refusing to softlink {src}')} >&2; fi")
         msg = f"Duplicate found for {src}. Action: Softlink" + (" [FORCED]" if force else " [SCRIPTED]")
         emit(f"[DEDUP:softlink] {msg}")
         log_and_script("dedup", cmds, msg, repo_root)
         if force:
+            if not os.path.exists(blob_path):
+                err_msg = f"CAS blob missing ({abs_blob}), refusing to softlink {src}"
+                emit(f"[ERROR] {err_msg}", stream=sys.stderr)
+                log_and_script("errors", [], err_msg, repo_root)
+                return
             try:
                 if os.path.lexists(src):
                     os.remove(src)
@@ -1140,6 +1161,12 @@ def parse_user_choices():
         action="store_true",
         help="Suppress normal status, command, and warning output across all modules",
     )
+    parser.add_argument(
+        "--resume",
+        metavar="EPOCH_OR_LATEST",
+        default=None,
+        help="Resume an interrupted run by epoch ID or 'latest' (reuses its epoch logs/scripts and skips completed files)",
+    )
     return parser.parse_args()
 
 
@@ -1211,6 +1238,167 @@ def group_and_sort_targets(targets, repo_root=None):
 
 
 ###########################################################################################################################################
+def checkpoint_dir(repo_root, epoch=None):
+    ep = TS_ScriptStart_Epoch if epoch is None else str(epoch)
+    d = Path(repo_root) / logScriptPathName / ep
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def checkpoint_write_manifest(repo_root, targets, args):
+    d = checkpoint_dir(repo_root)
+    manifest = {
+        "epoch": TS_ScriptStart_Epoch,
+        "iso": TS_ScriptStart_ISO,
+        "link_mode": args.link_mode,
+        "dedup_mode": args.dedup_mode,
+        "force": bool(args.force),
+        "targets": list(targets),
+    }
+    atomic_write(str(d / "manifest.json"), json.dumps(manifest, indent=2))
+
+
+def checkpoint_append(repo_root, filepath, status, file_hash=None, error=None):
+    d = checkpoint_dir(repo_root)
+    record = {"path": filepath, "status": status}
+    if file_hash:
+        record["hash"] = file_hash
+    if error:
+        record["error"] = error
+    with open(d / "completed.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def resolve_resume_epoch_dir(repo_root, resume_arg):
+    base = Path(repo_root) / logScriptPathName
+    if not base.is_dir():
+        raise FileNotFoundError(f"No archived run directory found at {base}")
+    if resume_arg == "latest":
+        epoch_dirs = sorted(
+            (p for p in base.iterdir() if p.is_dir() and p.name.isdigit()),
+            key=lambda p: int(p.name),
+        )
+        if not epoch_dirs:
+            raise FileNotFoundError(f"No previous epoch directories found under {base}")
+        return epoch_dirs[-1]
+    target_dir = base / str(resume_arg)
+    if not target_dir.is_dir():
+        raise FileNotFoundError(f"Epoch directory not found: {target_dir}")
+    return target_dir
+
+
+def load_resume_state(epoch_dir):
+    """
+    Loads manifest + completed checkpoint state from an epoch directory.
+    Falls back to parsing legacy sorted-target-files / ingest / dedup / skipped
+    logs if manifest.json does not exist (for runs interrupted before checkpointing).
+    """
+    manifest_path = epoch_dir / "manifest.json"
+    completed_path = epoch_dir / "completed.jsonl"
+
+    completed_paths = set()
+    registered_blobs = set()
+    manifest = None
+
+    if manifest_path.is_file():
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        if completed_path.is_file():
+            with open(completed_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if rec.get("status") in ("ok", "skipped") and rec.get("path"):
+                        completed_paths.add(rec["path"])
+                    if rec.get("hash"):
+                        registered_blobs.add(rec["hash"])
+        return {
+            "epoch": str(manifest.get("epoch", epoch_dir.name)),
+            "iso": manifest.get("iso") or TS_ScriptStart_ISO,
+            "targets": list(manifest.get("targets", [])),
+            "completed_paths": completed_paths,
+            "registered_blobs": registered_blobs,
+            "link_mode": manifest.get("link_mode"),
+            "dedup_mode": manifest.get("dedup_mode"),
+            "force": manifest.get("force"),
+        }
+
+    # Legacy fallback: parse sorted-target-files and action logs in O(lines) time
+    emit(f"[RESUME] No manifest.json in {epoch_dir}; parsing legacy logs...")
+    targets = []
+    iso = TS_ScriptStart_ISO
+    sorted_logs = sorted((epoch_dir / "sorted-target-files").glob("*.log")) if (epoch_dir / "sorted-target-files").is_dir() else []
+    if sorted_logs:
+        log_name = sorted_logs[0].name
+        if "__" in log_name:
+            iso = log_name.split("__", 1)[0]
+        for line in sorted_logs[0].read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if s.startswith("[") and s.endswith("]") and ("'" in s or '"' in s):
+                try:
+                    parsed = ast.literal_eval(s)
+                    if isinstance(parsed, list):
+                        targets = [str(x) for x in parsed]
+                except (SyntaxError, ValueError):
+                    pass
+
+    target_set = set(targets)
+    emit(f"[RESUME] Loaded {len(targets)} target(s) from sorted-target-files; scanning phase logs...")
+
+    def _mark_if_target(candidate):
+        p = candidate.strip()
+        if p in target_set:
+            completed_paths.add(p)
+
+    for phase in ("ingest", "dedup", "duplicates-with-earlier-origin", "skipped"):
+        phase_dir = epoch_dir / phase
+        if not phase_dir.is_dir():
+            continue
+        for lf in phase_dir.rglob("*.log"):
+            with open(lf, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    if phase == "ingest" and "Ingested new blob:" in s:
+                        parts = s.split("Ingested new blob:", 1)[1].strip().split(" from ", 1)
+                        if parts:
+                            registered_blobs.add(parts[0].strip())
+                        if len(parts) == 2:
+                            p = parts[1].replace(" [FORCED]", "").replace(" [SCRIPTED]", "").strip()
+                            _mark_if_target(p)
+                    elif phase == "dedup":
+                        if s.startswith("Duplicate found for ") and ". Action:" in s:
+                            _mark_if_target(s[len("Duplicate found for ") :].split(". Action:", 1)[0])
+                        elif s.startswith("Skipped dedup for ") and ": " in s:
+                            _mark_if_target(s[len("Skipped dedup for ") :].split(": ", 1)[0])
+                        elif s.startswith("Pruned ") and " from dedup:" in s:
+                            _mark_if_target(s[len("Pruned ") :].split(" from dedup:", 1)[0])
+                    elif phase == "duplicates-with-earlier-origin":
+                        _mark_if_target(s)
+                    elif phase == "skipped":
+                        if s.startswith("Skipped zero size file: "):
+                            _mark_if_target(s[len("Skipped zero size file: ") :])
+                        else:
+                            _mark_if_target(s)
+
+    return {
+        "epoch": epoch_dir.name,
+        "iso": iso,
+        "targets": targets,
+        "completed_paths": completed_paths,
+        "registered_blobs": registered_blobs,
+        "link_mode": None,
+        "dedup_mode": None,
+        "force": None,
+    }
+
+
 @trace
 def ingest_file_group(file_group, repo_root, cfg, args, registered_blobs=None):
     """
@@ -1218,12 +1406,8 @@ def ingest_file_group(file_group, repo_root, cfg, args, registered_blobs=None):
     ordered by earliest timestamp first to optimize deduplication
     and discovery/storage of the earliest created file.
 
-    Args:
-        file_group (list): List of file paths with identical size, sorted earliest first.
-        repo_root (str): CAS repository root.
-        cfg (dict): CAS configuration dict.
-        args (Namespace): CLI parsed arguments.
-        registered_blobs (set, optional): Set of blob hashes seen/registered in current session.
+    Each file is isolated in a try/except block so an unexpected error on one
+    file is logged to 'errors' and never aborts the rest of the run.
     """
     if not file_group:
         return
@@ -1236,7 +1420,20 @@ def ingest_file_group(file_group, repo_root, cfg, args, registered_blobs=None):
     )
 
     for target in file_group:
-        ingest_file(target, repo_root, cfg, args, registered_blobs=registered_blobs)
+        try:
+            file_hash = ingest_file(target, repo_root, cfg, args, registered_blobs=registered_blobs)
+            checkpoint_append(
+                repo_root,
+                target,
+                "ok" if file_hash else "skipped",
+                file_hash=file_hash,
+            )
+        except Exception as exc:
+            tb = traceback.format_exc()
+            err_msg = f"Error processing {target}: {exc}\n{tb}"
+            emit(f"[ERROR] Failed processing {target}: {exc}", stream=sys.stderr)
+            log_and_script("errors", [], err_msg, repo_root)
+            checkpoint_append(repo_root, target, "error", error=str(exc))
 
 
 ###########################################################################################################################################
@@ -1245,7 +1442,7 @@ def ingest_file_group(file_group, repo_root, cfg, args, registered_blobs=None):
 ###########################################################################################################################################
 @trace
 def main():
-    global QUIET
+    global QUIET, TS_ScriptStart_Epoch, TS_ScriptStart_ISO
 
     args = parse_user_choices()
     QUIET = bool(args.quiet)
@@ -1256,6 +1453,33 @@ def main():
         shards_migrate(args.repo, args.shard_depth, args.format, args.suffix)
         cfg["shard_depth"] = args.shard_depth
         atomic_write(os.path.join(args.repo, CONFIG_FILE), json.dumps(cfg, indent=2))
+        return
+
+    if args.resume:
+        epoch_dir = resolve_resume_epoch_dir(args.repo, args.resume)
+        state = load_resume_state(epoch_dir)
+        TS_ScriptStart_Epoch = state["epoch"]
+        TS_ScriptStart_ISO = state["iso"]
+        if state["link_mode"] is not None:
+            args.link_mode = state["link_mode"]
+        if state["dedup_mode"] is not None:
+            args.dedup_mode = state["dedup_mode"]
+        if state["force"] is not None:
+            args.force = state["force"]
+
+        completed = state["completed_paths"]
+        remaining = [t for t in state["targets"] if t not in completed and os.path.isfile(t)]
+        registered_blobs = set(state["registered_blobs"])
+
+        emit(f"[RESUME] Resuming epoch {TS_ScriptStart_Epoch}: {len(completed)} completed, {len(remaining)} remaining")
+        if not remaining:
+            emit("[RESUME] Nothing left to process.")
+            return
+
+        # Preserve remaining order grouped by size
+        grouped_targets = group_and_sort_targets(remaining, repo_root=args.repo)
+        for size, file_group in grouped_targets:
+            ingest_file_group(file_group, args.repo, cfg, args, registered_blobs=registered_blobs)
         return
 
     targets = set()
@@ -1296,6 +1520,7 @@ def main():
         f"{all_sorted_targets}",
         args.repo,
     )
+    checkpoint_write_manifest(args.repo, all_sorted_targets, args)
 
     # Shared set to track blobs registered in current ingestion session
     registered_blobs = set()
